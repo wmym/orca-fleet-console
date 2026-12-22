@@ -1,0 +1,19 @@
+{
+  "name": "orca-fleet-console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Fleet Console — multi-task dispatch board plugin for Orca",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "vitest": "5.1.0"
+  }
+}

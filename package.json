@@ -12,6 +12,7 @@
     "test:watch": "vitest"
   },
   "devDependencies": {
+    "happy-dom": "21.0.4",
     "react": "19.2.9",
     "react-dom": "19.2.9",
     "vitest": "5.1.0"

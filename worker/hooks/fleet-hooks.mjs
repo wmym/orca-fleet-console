@@ -43,6 +43,13 @@ const FLEET_PROMPT_MAX_BYTES = 32 * 1024
 export const AGENT_WORKTREE_PREFIX = 'agent-'
 
 /**
+ * 5020688199：进程内 fleet 归属缓存的容量上限。宿主单机同时开着的终端数量级在几十以内，
+ * 256 已经是「不会把刚认过的 fleet 终端挤掉」的余量；有界的意义只在于钩子活得和 worker 一样久，
+ * 不能拿一个只增集合当归属账本。
+ */
+const FLEET_IDENTITY_CACHE_LIMIT = 256
+
+/**
  * F-305 分支模板。PRD 写的是 agent/<taskId>，但真实机器的分支是 fleet-agent/agent-<taskId>
  * （PR 通道 worker/host/task-actions.mjs 优先取 tasks.branch —— 宿主 workspace.create 的返回值，
  * 只有该字段缺失时才回退到本模板推导，见 D73），
@@ -216,16 +223,18 @@ function lexShellText(text) {
   }
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i]
-    if (/\s/.test(ch)) {
-      closeToken()
-      continue
-    }
+    // 段分隔符必须先判：`\n`/`\r` 同时命中 `/\s/`，先判空白会把两段并成一段，
+    // 于是 `git reset --soft HEAD~1\necho --hard` 误命中 reset --hard（5020688180）。
     if (SEGMENT_BREAKS.includes(ch)) {
       closeToken()
       if (current.length !== 0) {
         segments.push(current)
         current = []
       }
+      continue
+    }
+    if (/\s/.test(ch)) {
+      closeToken()
       continue
     }
     if (ch === '"' || ch === "'") {
@@ -503,6 +512,33 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+/**
+ * 5020688210：本轮派发的工具调用计数（F-302 的预算依据）。
+ *
+ * runner-contract 里 maxTurns 是**每轮派发一份**预算，`tasks.usage.turns` 却是任务生命周期的累计
+ * （续跑沿用同一行），拿累计判上限会让超时续跑后的第一次调用就被拒。计数只能来自事件时间线，
+ * 而时间线里的 `tool_call` 有两种可用形态，取两者较大值：
+ * - 按 `runId` 数（F-601 起 TUI 记账会把 launched 的 runId 写到列上）；
+ * - 按位置数（`launchedAt` 之后的 `tool_call`）——旧库里 runId 列为空、或 launched 带 runId 而
+ *   tool_call 行没带（列缺失那版 store）时，这一路仍能给出本轮真实次数。
+ * 时间线是 resolveRunningTask 命中任务后顺带取回的（当时已为 F-601 取过），这里不再读库。
+ * @param {Array<Record<string, unknown>>} events
+ * @param {string|null} runId 当前 run 的 runId，旧数据可能为 null
+ * @param {number} launchedAt 命中的 launched 行在 events 里的下标
+ * @returns {number}
+ */
+function countRunToolCalls(events, runId, launchedAt) {
+  let byRun = 0
+  let byPosition = 0
+  for (let i = 0; i < events.length; i += 1) {
+    const entry = events[i]
+    if (!isRecord(entry) || entry.kind !== 'tool_call') continue
+    if (i > launchedAt) byPosition += 1
+    if (runId !== null && runId !== '' && entry.runId === runId) byRun += 1
+  }
+  return Math.max(byRun, byPosition)
+}
+
 /** 尽力而为：记账类调用失败不影响主决策。@param {() => Promise<unknown>|undefined} work */
 async function safeBookkeeping(work) {
   try {
@@ -542,6 +578,47 @@ export function createFleetHookHandlers(deps = {}) {
   const denyPatterns = customDenyPatterns ? input.config.denyPatterns : DEFAULT_TOOL_DENY_PATTERNS
 
   /**
+   * 5020688199：已确认属于 fleet 的终端 / workspace 键（`t:<terminalId>` / `w:<workspaceId>`），
+   * 插入序、超上限淘汰最旧。
+   *
+   * WHY 需要它：`agent.tool.before` 在 manifest 里声明 `onError:'deny'`，钩子一抛错宿主就拒掉
+   * **所有**工具调用。而「这台终端是不是 fleet 的」原先只能靠 `listTasks` + `listEvents` 这次
+   * 易失败的查询回答——store 一读就炸，用户自己的 agent 陪着一起被拦。归属因此不能建在这次查询上：
+   * 成功解析过（或 `agent.prompt.before` 精确命中过）的终端才登记，登记后 store 再故障继续
+   * fail-closed，没登记过的一律放行。只在两条「确实证明了是 fleet」的路径上写，绝不预登记可疑键。
+   * @type {Set<string>}
+   */
+  const fleetIdentities = new Set()
+
+  /** @param {Record<string, unknown>} event @returns {string[]} 该事件可用的归属键（可能为空） */
+  function identityKeys(event) {
+    const keys = []
+    if (typeof event.terminalId === 'string' && event.terminalId !== '') {
+      keys.push(`t:${event.terminalId}`)
+    }
+    if (typeof event.workspaceId === 'string' && event.workspaceId !== '') {
+      keys.push(`w:${event.workspaceId}`)
+    }
+    return keys
+  }
+
+  /** 登记归属（有界：只淘汰自己挤出去的最旧一条）。@param {Record<string, unknown>} event */
+  function rememberFleetIdentity(event) {
+    for (const key of identityKeys(event)) {
+      if (fleetIdentities.has(key)) continue
+      fleetIdentities.add(key)
+      if (fleetIdentities.size <= FLEET_IDENTITY_CACHE_LIMIT) continue
+      const oldest = fleetIdentities.values().next().value
+      if (typeof oldest === 'string') fleetIdentities.delete(oldest)
+    }
+  }
+
+  /** 事件是否命中已登记的 fleet 归属。@param {Record<string, unknown>} event @returns {boolean} */
+  function isKnownFleetIdentity(event) {
+    return identityKeys(event).some((key) => fleetIdentities.has(key))
+  }
+
+  /**
    * F-305：worktree 名 → fleet 任务（agent-<taskId> 或对上 worktreeName）。找不到返回 null。
    * @param {string} name
    */
@@ -558,8 +635,14 @@ export function createFleetHookHandlers(deps = {}) {
 
   /**
    * WP3.2：提示词文本 → 尚未收口的 fleet 任务。只在 `queued` / `running` 里找（派发中的首轮），
-   * 多条命中取 `updatedAt` 最新的一条（同提示词并发建任务时取最近动过的那条，宁可错加一次收尾
-   * 指令，也不要把别人的提示词改掉——人工提示词宿主本来就不送钩子）。
+   * 多条命中取 `updatedAt` 最新的一条。
+   *
+   * 5020688188：**只认精确等于 `tasks.prompt` 的文本**，不做任意前缀匹配。前缀判据会让短提示词
+   * 变成通配符（任务「Fix」把用户的「Fix logging」也认成 fleet 首轮，追加收尾指令并留审计），
+   * 而钩子中段的 payload 只有 `{agent, terminalId, prompt, inputKind}`，没有任何可核对的派发标识
+   * 可以替代。误改写人工提示词的代价（把别人的会话按 fleet 口径引导、审计失真）远高于漏兜底：
+   * 派发路径的收尾指令由 `fleet-scheduler.withDispatchWrapUp` 在写库前就拼好（宿主送来的已是带
+   * 标记的文本，本钩子对它短路），本函数只是「库里原文未拼」时的兜底闸口。
    * @param {string} prompt
    * @returns {Promise<Record<string, unknown>|null>}
    */
@@ -571,8 +654,7 @@ export function createFleetHookHandlers(deps = {}) {
       if (!isRecord(row) || typeof row.id !== 'string') continue
       if (row.status !== 'queued' && row.status !== 'running') continue
       const own = typeof row.prompt === 'string' ? row.prompt : ''
-      if (own === '') continue
-      if (!(own === prompt || prompt.startsWith(own))) continue
+      if (own === '' || own !== prompt) continue
       if (!hit || String(row.updatedAt ?? '') >= String(hit.updatedAt ?? '')) hit = row
     }
     return hit
@@ -581,11 +663,12 @@ export function createFleetHookHandlers(deps = {}) {
   /**
    * F-302/F-304：terminalId（或 workspaceId）→ running 的 fleet 任务，通过最近一条 launched
    * 事件的 paneKey/runId 对上。对不上说明是用户自己的终端，不干预。
-   * 顺带带出该 launched 事件的 runId（F-601 的 tool_call 事件要按 run 归属）。
-   * （不做缓存：命中后仍需任务行的 maxTurns/agentKind，一次 listTasks+listEvents 足够快，
-   * 且保证读到最新上限与任务状态。）
+   * 顺带带出该 launched 事件的 runId（F-601 的 tool_call 事件与 F-302 的回合计数都要按 run 归属）。
+   * （命中后仍需任务行的 maxTurns/agentKind，所以每次读一遍 listTasks+listEvents，不缓存任务行；
+   * 但**归属**由调用方登记进 fleetIdentities，见 5020688199——那次阅读抛错时要靠它决定拦还是放行。
+   * 返回的 events 是当前 run 的回合计数依据，免得再读一次。）
    * @param {{ terminalId?: unknown, workspaceId?: unknown }} event
-   * @returns {Promise<{ row: Record<string, unknown>, runId: string|null }|null>}
+   * @returns {Promise<{ row: Record<string, unknown>, runId: string|null, events: Array<Record<string, unknown>>, launchedAt: number }|null>}
    */
   async function resolveRunningTask(event) {
     const terminalId = typeof event.terminalId === 'string' ? event.terminalId : ''
@@ -607,9 +690,10 @@ export function createFleetHookHandlers(deps = {}) {
             : typeof payload.runId === 'string'
               ? payload.runId
               : null
-        if (terminalId !== '' && payload.paneKey === terminalId) return { row, runId }
+        if (terminalId !== '' && payload.paneKey === terminalId)
+          return { row, runId, events, launchedAt: i }
         if (terminalId === '' && workspaceId !== '' && payload.runId === workspaceId)
-          return { row, runId }
+          return { row, runId, events, launchedAt: i }
         break
       }
     }
@@ -645,14 +729,24 @@ export function createFleetHookHandlers(deps = {}) {
    * F-304 + F-302：agent.tool.before —— 先 F-304 禁用模式拒绝（任何 kind 的 fleet 任务），
    * 再 F-302 回合上限（TUI 用 tool-call 计数；无头 kind 走 result num_turns，这里跳过避免双计）。
    * 未对上 running fleet 任务的调用（用户自己的 agent）原样放行。
-   * 错误不吞：manifest 声明 onError:'deny'，链上 fail-closed。
+   * 错误不吞：manifest 声明 onError:'deny'，链上 fail-closed——但 fail-closed 的范围是
+   * 「已确认属于 fleet 的终端」（5020688199）：store 读失败而归属未知时放行，不让护栏替无关
+   * agent 做决定。
    * @param {unknown} event
    * @param {(event?: unknown) => unknown} next
    */
   async function handleAgentToolBefore(event, next) {
     if (!isRecord(event)) return next()
-    const match = await resolveRunningTask(event)
+    /** @type {Awaited<ReturnType<typeof resolveRunningTask>>} */
+    let match = null
+    try {
+      match = await resolveRunningTask(event)
+    } catch (error) {
+      if (isKnownFleetIdentity(event)) throw error
+      return next()
+    }
     if (!match) return next()
+    rememberFleetIdentity(event)
     const task = match.row
     const taskId = typeof task.id === 'string' ? task.id : ''
     const toolName = typeof event.tool === 'string' ? event.tool : ''
@@ -697,16 +791,14 @@ export function createFleetHookHandlers(deps = {}) {
         ? task.maxTurns
         : null
     if (maxTurns === null) return next()
-    if (
-      taskId === '' ||
-      typeof store.getUsage !== 'function' ||
-      typeof store.updateUsage !== 'function'
-    ) {
+    if (taskId === '' || typeof store.updateUsage !== 'function') {
       return next()
     }
-    const usage = await store.getUsage(taskId)
-    const used =
-      usage && typeof usage.turns === 'number' && Number.isFinite(usage.turns) ? usage.turns : 0
+    // 5020688210：预算按**当前 run** 计，不看 usage.turns。runner-contract 给的是「每轮派发一份
+    // 回合预算」，而 usage.turns 是任务生命周期累计（续跑沿用同一任务行），拿它判上限会让超时
+    // 续跑后的第一次工具调用就被护栏拦死。累计值仍由下面的 updateUsage 继续写，供用量报表用——
+    // 两件事，别再混用。拒绝理由、needs_you 与审计里的 turns 也是本轮数（人工要看的是这一轮烧了多少）。
+    const used = countRunToolCalls(match.events, match.runId, match.launchedAt)
     if (used >= maxTurns) {
       // 到顶：拒绝（Claude Code 会看到理由）并转人工。记账尽力而为，失败不影响拒绝。
       await safeBookkeeping(() =>
@@ -746,6 +838,8 @@ export function createFleetHookHandlers(deps = {}) {
     if (prompt.length + FLEET_WRAP_UP_DIRECTIVE.length > FLEET_PROMPT_MAX_BYTES) return next()
     const task = await findTaskByDispatchPrompt(prompt)
     if (!task) return next()
+    // 精确命中一次派发文本＝确认这是 fleet 的终端。登记归属，后续 store 故障时它按 fail-closed 走。
+    rememberFleetIdentity(event)
     const taskId = typeof task.id === 'string' ? task.id : ''
     const inputKind = typeof event.inputKind === 'string' ? event.inputKind : ''
     const sent = prompt + FLEET_WRAP_UP_DIRECTIVE

@@ -54,7 +54,10 @@ export const HOST_ENV_NOISE: readonly { name: string; re: RegExp }[] = [
   // bash / zsh 提示符：user@host:~/dir$ 、root@host:/tmp#
   { name: 'user@host 提示符', re: /^[A-Za-z0-9._$-]+@[A-Za-z0-9._-]+[:\s][^\n]*[$#>]\s*$/ },
   // POSIX 绝对路径独占整行（≥2 段，不吃单个 `/` 或单词）。
-  { name: 'POSIX 路径独占整行', re: /^\/(?:[A-Za-z0-9._~-]+\/?){2,}$/ },
+  // 5020704167：与 worker/observer/observer.mjs 的同一条逐字同步——组件必须显式以 `/` 收尾，
+  // 写成 `(?:X+\/?){2,}` 会在非路径结尾的输入上指数回溯（实测 34 字符 20s），而答案文本先过
+  // 本判据后截断。对拍：board.test.tsx 的判据表逐字一致 + board-host-env.test.ts 的结论一致。
+  { name: 'POSIX 路径独占整行', re: /^\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]+\/?$/ },
   // UNC 路径独占整行。
   { name: 'UNC 路径独占整行', re: /^\\\\[A-Za-z0-9._$-]+(?:\\[^\s]*)+\\?$/ },
   // 裸提示符符元。

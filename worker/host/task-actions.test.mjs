@@ -1824,7 +1824,8 @@ describe('fleet.action approve 的 fork+PR 通道（wait_review→done）', () =
     expect(gitArgs.join(' ')).toContain(
       `refs/heads/fleet-agent/agent-${row.id}:refs/heads/fleet-agent/agent-${row.id}`
     )
-    expect(gitArgs.find((arg) => arg.startsWith('!f('))).not.toContain(TOKEN)
+    // §1.3 之后第二条 `-c` 是 `credential.helper=<片段>`（裸片段会让 Git 2.56.1 解析失败）
+    expect(gitArgs.find((arg) => arg.includes('credential.helper=!f('))).not.toContain(TOKEN)
     expect(gitOpts.env.GH_TOKEN).toBe(TOKEN)
 
     // POST /repos/HKUDS/DeepTutor/pulls：head 跨 fork 记法、base dev、正文含 Fixes #123

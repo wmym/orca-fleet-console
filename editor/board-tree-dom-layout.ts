@@ -6,9 +6,10 @@ import {
   TASK_H,
   TASK_W,
   Y_SUB,
-  type FleetSnapshot,
   type ProjectTree,
-  type TreeCanvasCollapse
+  type ProjectTreeNode,
+  type TreeCanvasCollapse,
+  type TreeProjectBucket
 } from './board-tree-dom-types'
 
 // ── 工具函数 ──
@@ -65,6 +66,21 @@ export function formatTokens(n?: number): string {
 }
 
 // ── 布局计算（与原型 tree.js 同构）──
+//
+// §9.5：唯一的数据源是 projectTree 的投影，不是完整 snapshot。项目桶（含合成桶）、
+// 每个桶的 roots、节点的 children 都是投影算完血缘归一化（孤儿 / 自引用 / 成环 / 跨项目 /
+// 血缘未投影一律落项目根）与筛选（lanes + query + projectId，命中者的祖先链留作 context）
+// 之后的结果，画布这里再叠一层 done 开关，就不会再画出「投影已经判掉」的节点。
+
+export type TreeRow = 'task' | 'sub'
+
+export type NodePlacement = {
+  /** 中心 x（世界坐标，已含 shift）。 */
+  cx: number
+  row: TreeRow
+  /** 这个节点的血缘链，与边的 data-ids 同口径（trace 靠前缀比对谁在链上）。 */
+  chain: string
+}
 
 export type LayoutResult = {
   worldW: number
@@ -76,25 +92,62 @@ export type LayoutResult = {
   subCenters: number[]
   openProjectId: string | null
   openTaskId: string | null
+  /** 图上真会摆出来的三档节点（已按折叠与 done 开关收口）。 */
+  projects: TreeProjectBucket[]
+  projectNodes: ProjectTreeNode[]
+  subNodes: ProjectTreeNode[]
+  /** 任务 / 子任务 id → 坐标，供依赖边判定「两端是不是都在场」。 */
+  positions: Map<string, NodePlacement>
+}
+
+/**
+ * done 开关：投影对象是 board.tsx 与树行共用的同一份，这里只造新数组，绝不就地改 roots。
+ * 被挡掉的 done 节点若还挂着未完成的子，子也随之不上图——它在这一版布局里只有那一条下钻路径。
+ */
+export function drawableTree(tree: ProjectTree, showDone: boolean): ProjectTree {
+  if (showDone) return tree
+  const projects = (Array.isArray(tree?.projects) ? tree.projects : []).map((bucket) => ({
+    ...bucket,
+    roots: (bucket.roots ?? []).filter((node) => node.status !== 'done')
+  }))
+  return { ...tree, projects }
+}
+
+/** 一个项目桶里投影可见的节点总数（含各层 children），done 另计——项目卡的「在飞」用它。 */
+export function bucketActiveCount(bucket: TreeProjectBucket): number {
+  let count = 0
+  const pending = [...(bucket.roots ?? [])]
+  const seen = new Set<ProjectTreeNode>()
+  while (pending.length > 0) {
+    const node = pending.shift()!
+    if (node === null || typeof node !== 'object' || seen.has(node)) continue
+    seen.add(node)
+    if (node.status !== 'done') count += 1
+    pending.push(...(Array.isArray(node.children) ? node.children : []))
+  }
+  return count
 }
 
 export function computeLayout(
-  snapshot: FleetSnapshot,
-  _tree: ProjectTree,
+  tree: ProjectTree,
   collapsed?: TreeCanvasCollapse
 ): LayoutResult {
-  const projects = snapshot.projects
-  const tasks = snapshot.tasks
+  const projects = Array.isArray(tree?.projects) ? tree.projects : []
+  const foldedProjects = Array.isArray(collapsed?.projects) ? collapsed.projects : []
+  const foldedTasks = Array.isArray(collapsed?.tasks) ? collapsed.tasks : []
 
-  // 找到展开的项目和任务（单路径下钻）
-  const openProjectId = projects.find((p) => !collapsed?.projects?.includes(p.id))?.id ?? null
-  const openProject = projects.find((p) => p.id === openProjectId)
-  const projectTasks = openProject
-    ? tasks.filter((t) => t.projectId === openProject.id && !t.parentTaskId)
-    : []
-  const openTaskId = projectTasks.find((t) => !collapsed?.tasks?.includes(t.id))?.id ?? null
-  const openTask = projectTasks.find((t) => t.id === openTaskId)
-  const subtasks = openTask ? tasks.filter((t) => t.parentTaskId === openTask.id) : []
+  // 单路径下钻：第一个没被折起来的项目
+  const openProject = projects.find((p) => !foldedProjects.includes(p.id)) ?? null
+  const openProjectId = openProject?.id ?? null
+  const projectNodes = openProject?.roots ?? []
+  const hasKids = (t: ProjectTreeNode) => Array.isArray(t.children) && t.children.length > 0
+  // 画布只有一行子任务位，展开哪条根得有优先级（用户折掉的那条永远不算候选）：
+  // 在跑的且有子 → 第一条有子的 → 就是第一条。默认展开一条没子的根等于把那行白白空着。
+  const roots = projectNodes.filter((t) => !foldedTasks.includes(t.id))
+  const openTask =
+    roots.find((t) => t.status === 'running' && hasKids(t)) ?? roots.find(hasKids) ?? roots[0] ?? null
+  const openTaskId = openTask?.id ?? null
+  const subNodes = openTask?.children ?? []
 
   // 项目行
   const projRowW = projects.length * PROJ_W + (projects.length - 1) * GAP_P
@@ -103,15 +156,15 @@ export function computeLayout(
   const expCx = openProject ? projCenters[projects.indexOf(openProject)] : rootCx
 
   // 任务行（按展开项目中心对齐）
-  const taskRowW = projectTasks.length * TASK_W + (projectTasks.length - 1) * GAP_T
-  const taskCenters = projectTasks.map(
+  const taskRowW = projectNodes.length * TASK_W + (projectNodes.length - 1) * GAP_T
+  const taskCenters = projectNodes.map(
     (_, i) => expCx - taskRowW / 2 + i * (TASK_W + GAP_T) + TASK_W / 2
   )
-  const expTaskCx = openTask ? taskCenters[projectTasks.indexOf(openTask)] : expCx
+  const expTaskCx = openTask ? taskCenters[projectNodes.indexOf(openTask)] : expCx
 
   // 子任务行（按展开任务中心对齐）
-  const subRowW = subtasks.length * TASK_W + (subtasks.length - 1) * GAP_T
-  const subCenters = subtasks.map(
+  const subRowW = subNodes.length * TASK_W + (subNodes.length - 1) * GAP_T
+  const subCenters = subNodes.map(
     (_, i) => expTaskCx - subRowW / 2 + i * (TASK_W + GAP_T) + TASK_W / 2
   )
 
@@ -133,6 +186,19 @@ export function computeLayout(
   const worldW = maxX + shift + 40
   const worldH = Y_SUB + TASK_H + 40
 
+  const positions = new Map<string, NodePlacement>()
+  const place = (node: ProjectTreeNode, i: number, centers: number[], row: TreeRow) => {
+    const id = typeof node?.id === 'string' ? node.id : ''
+    if (id === '') return
+    const chain =
+      row === 'task'
+        ? `root,${openProjectId},${id}`
+        : `root,${openProjectId},${openTaskId},${id}`
+    positions.set(id, { cx: centers[i] + shift, row, chain })
+  }
+  projectNodes.forEach((node, i) => place(node, i, taskCenters, 'task'))
+  subNodes.forEach((node, i) => place(node, i, subCenters, 'sub'))
+
   return {
     worldW,
     worldH,
@@ -142,6 +208,10 @@ export function computeLayout(
     taskCenters,
     subCenters,
     openProjectId,
-    openTaskId
+    openTaskId,
+    projects,
+    projectNodes,
+    subNodes,
+    positions
   }
 }

@@ -370,6 +370,48 @@ describe('panel-mini：真实快照渲染（F-504 不再是占位）', () => {
     cleanup()
   })
 
+  /**
+   * G10 §10.7：裁过的帧是**局部**视图（非活动任务先被丢，极端时整列裁空），它一次都不算「连上了」。
+   * 提前 writeReady(true) 会把「还没看到全量」画成「队列是空的」——用户读到的是「没有任务」。
+   */
+  it('首帧还没落地时只收到截断帧：既不报就绪，也不宣称空队列；随后全量快照才 ready', async () => {
+    const { FleetMini, setup, stub } = await freshPanel()
+    let deliver: ((value: unknown) => void) | null = null
+    stub.plugin.__setHandler(
+      REQUESTS.snapshot,
+      () =>
+        new Promise((resolve) => {
+          deliver = resolve
+        })
+    )
+    const cleanup = setup(makeContext())
+    await flush()
+
+    stub.emit(EVENTS.state, {
+      revision: 9,
+      tasks: [],
+      projects: SNAPSHOT.projects,
+      truncated: true
+    })
+    const waiting = render(FleetMini)
+    expect(waiting).toContain('正在连接 fleet worker…')
+    expect(waiting).toContain('等待首批任务…')
+    expect(waiting).not.toContain('队列是空的')
+    // 一次 ready 都不许写：就绪只能来自完整快照。
+    expect(mockAtomWrites.filter((kind) => kind === 'ready')).toEqual([])
+
+    // 全量快照回来才就绪，文案跟着换成真读数。
+    deliver?.(SNAPSHOT)
+    await flush()
+    const readyHtml = render(FleetMini)
+    expect(readyHtml).not.toContain('正在连接 fleet worker…')
+    expect(readyHtml).toContain('需要你 1')
+    // 空库文案只在真实的全量空快照上出现。
+    stub.emit(EVENTS.state, { ...SNAPSHOT, revision: 11, tasks: [], truncated: false })
+    expect(render(FleetMini)).toContain('队列是空的')
+    cleanup()
+  })
+
   it('agent.status.changed 防抖 500ms 后重拉一次（多条事件只问一次）', async () => {
     const { setup, stub } = await freshPanel()
     vi.useFakeTimers()

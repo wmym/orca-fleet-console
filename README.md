@@ -69,22 +69,37 @@ orca plugin install <解包后的 fleet-console 目录> --approve ap1-…
 
 | 项 | 位置 / 方式 | 说明 |
 | --- | --- | --- |
-| 任务库 SQLite | Orca userData 下 `plugins-data/<插件键>/fleet.db` | 插件键：GitHub 安装为 `wmym.fleet-console`，dev 加载为 `local.fleet-console`；可用环境变量 `FLEET_CONSOLE_DATA_DIR` 覆盖目录。两者数据目录不同，切换安装方式不会自动迁移 |
-| GitHub token | 插件自有加密 secrets（`secrets.json.enc`，由系统 keyring 保护），键名 `github_token` | 仅在 PR 通道使用：只在内存与子进程 env 中存在，不入库、不落盘、不进日志；缺失时 approve 照常成功，只是跳过开 PR |
+| 任务库 SQLite | Orca userData 下 `plugins-data/fleet-console/fleet.db` | **路径按插件固定，不按安装方式派生**：GitHub 安装（插件键 `wmym.fleet-console`）与 dev 加载（`local.fleet-console`）打开的是同一份库，同一 Orca profile 内共享——切换安装方式既不迁移、也不隔离，两者同时在册就是共写一个库。宿主没给 userData 时退回系统临时目录下的 `fleet-console/`；目录能否覆盖见下面「环境变量」一行 |
+| GitHub token | 插件自有加密 secrets（`secrets.json.enc`，由系统 keyring 保护），键名 `github_token` | 仅在 PR 通道使用：只在内存与子进程 env 中存在，不入库、不落盘、不进日志；缺失时 approve 照常成功，只是跳过开 PR。secrets 的落点由**宿主按插件键**派生（`plugins-data/<插件键>/secrets.json.enc`），跟上面那份按插件固定的库不是一回事：换安装方式后 token 要重设，任务库却原样还在 |
 | 本地直连 git 例外 | 插件设置 `allowLocalDirectGit`（默认开） | 控制 worker 是否允许在 workspace/worktree 里直接跑只读 git（diff 分页、改动统计等） |
 | 并发上限等 | worker 内部 KV / 默认值 | 全局并发默认 8、每项目默认 3；详见 [docs/dev-guide.md](docs/dev-guide.md) §3.3 |
+
+**环境变量（如实）**：worker 读三个自有变量——`FLEET_CONSOLE_DATA_DIR`（库目录）、
+`FLEET_CONSOLE_HEADLESS_MODEL`（无头模型档位）、`FLEET_CONSOLE_DISPATCH_FAILURE_WINDOW_MS`（派发失败
+观察窗口），取值来源是 worker 自己进程的环境变量。而 Orca 拉起 worker 时透传哪些变量由宿主侧的白名单
+决定，其中没有 `FLEET_CONSOLE_*`，所以**常规安装里这三个变量改不动**（单测、以及任何你能自行控制
+worker 环境的跑法除外）。把它们接进插件设置/存储通道的事已在
+[PRD v0.1.1 §6.3](docs/prd-v0.1.1-coderabbit-fixes.md) 立项，落地前请当作不可配：可配的只有
+`allowLocalDirectGit`（插件设置）与并发上限（看板 / worker KV）。
 
 PR 通道默认只映射了 `deeptutor` 一个项目（`worker/host/pr-map.mjs`），其余项目 approve 后跳过开 PR 并记审计；
 运行期映射可通过 worker KV 覆盖。
 
 ## 开发
 
+**前置：以下命令都要在源码仓库检出的根目录里跑。** 上面两种安装方式拿到的是**运行面**——里面没有
+`package.json`、没有 `testing/`、也没有任何 `*.test.*`。在安装目录或解包目录里执行 `npm install` /
+`npm test` / `orca plugin dev load .` 都会失败（没有依赖清单可装、没有测试可跑）。
+
 ```bash
+git clone https://github.com/wmym/orca-fleet-console
+cd orca-fleet-console                        # 仓库根，后面的命令都在这里
+
 # 环境：Node >= 22.5
 npm install
-npm test                                   # vitest，70 个测试文件（worker / editor / src / shared）
+npm test                                   # vitest，71 个测试文件（worker / editor / src / shared）
 
-# 开发方式加载到本机 Orca（钩子、监视重载；插件键为 local.fleet-console）
+# 开发方式加载到本机 Orca（钩子、监视重载；插件键为 local.fleet-console，任务库仍与 GitHub 安装同一份）
 orca plugin dev load .
 orca plugin logs local.fleet-console
 orca plugin dev unload .
@@ -92,6 +107,9 @@ orca plugin dev unload .
 
 - `orca plugin validate .` 做 manifest 与产物校验；`orca plugin release-entry .` 打印当前提交对应的 catalog release 条目。
 - 结构与实现说明见 [docs/dev-guide.md](docs/dev-guide.md)，其余回归/设计记录在 [docs/](docs/)。
+
+下面是**源码检出**目录的结构（运行面发布包不带 `package.json`、`testing/` 与各 `*.test.*`，
+见上面的前置）：
 
 ```
 orca-plugin.json          manifest（贡献点、能力、设置）
@@ -115,7 +133,9 @@ docs/                     开发说明与实现记录
 - 主要在 Windows + Orca 1.4.295 + 本机 `qodercli` 上验证；WSL / SSH 多宿主未测。
 - 看板不读 `.fleet` 文件内容，它只是入口。
 - 成本护栏只记账（turns / tokens），不做实时成本拦截；硬拦截靠超时与回合上限。
-- 从 GitHub 安装与 dev 加载的插件键不同（`wmym.fleet-console` vs `local.fleet-console`），数据目录各自独立。
+- 插件键随安装方式不同（`wmym.fleet-console` vs `local.fleet-console`），但**任务库不按插件键派生**：
+  两者共用 `plugins-data/fleet-console/fleet.db`（同一 Orca profile 内共享，没有互相隔离这回事）。
+  按插件键隔离的只有宿主管的 secrets，所以换安装方式会「丢 token、留着任务」。
 - 以中文界面为主。
 
 ## License

@@ -10,9 +10,12 @@
  * # 凭据处理（最重要约束：token 永不落盘 / 永不进 DB / 永不进 git config / 永不进日志）
  * - token 由调用方（task-actions 的 githubTokenProvider 注入点）运行时提供，本模块只在内存持有；
  * - git push：URL 作为位置参数传给 `git push`（不建 remote、不写 .git/config），URL 不含 token；
- *   凭据用进程级注入——env GH_TOKEN + 内联 credential helper（`-c credential.helper=...`，
- *   helper 片段里只引用 $GH_TOKEN 环境变量，argv 与磁盘上均无 token 明文）；先 `-c
- *   credential.helper=`（空值重置 helper 链，屏蔽系统/全局 helper）再挂内联 helper；
+ *   凭据用进程级注入——env GH_TOKEN + 内联 credential helper，helper 片段里只引用 $GH_TOKEN
+ *   环境变量，argv 与磁盘上均无 token 明文；
+ *   两条 `-c` 都写成 `key=value`：先 `-c credential.helper=`（空值重置 helper 链，屏蔽系统/全局
+ *   helper）再 `-c credential.helper=!f(){…}; f` 挂内联 helper。**第二条必须带键名**——裸片段当
+ *   `-c` 的值在 Git 2.56.1 上是 `fatal: unable to parse command-line config` + exit 128
+ *   （PRD v0.1.1 §1.3，回归钉在 pr.test.mjs 的真 git `config --get-all` 那条）；
  *   GIT_TERMINAL_PROMPT=0 保证凭据失败时快速报错而不是挂起等终端输入；
  * - GitHub API：token 只出现在 POST 请求头 Authorization（走网络所必需），错误消息一律经
  *   redact() 脱敏后才对外抛出/落 audit。
@@ -82,11 +85,24 @@ function summarizePrompt(prompt) {
 /**
  * 生成 PR 正文：`Fixes #<issue>`（issue 解析不到就省略）+ 改动说明（从 prompt 提炼）+
  * 测试说明 + 标准清单。清单是按上游常见 PR 模板结构合成的占位（拿不到模板原文）。
+ *
+ * PRD v0.1.1 §1.2：本工作流没有跑过头测试，所以**默认**不得声称「本地单元测试通过」——
+ * 那一格留空并写明未验证，把结论交回维护者与上游 CI。只有调用方确实跑过并传回结果
+ * （`testResult` 为 `true` 或 `{ verified: true }`）才勾上，别的形状一律按未验证处理。
  * @param {{ taskTitle: unknown, prompt: unknown, issueNumber: string|null,
- *   headBranch: string, baseBranch: string }} input
+ *   headBranch: string, baseBranch: string,
+ *   testResult?: unknown }} input
  * @returns {string}
  */
-export function buildPrBody({ taskTitle, prompt, issueNumber, headBranch, baseBranch }) {
+export function buildPrBody({
+  taskTitle,
+  prompt,
+  issueNumber,
+  headBranch,
+  baseBranch,
+  testResult
+}) {
+  const verified = testResult === true || testResult?.verified === true
   const lines = []
   if (issueNumber) {
     lines.push(`Fixes #${issueNumber}`, '')
@@ -98,14 +114,16 @@ export function buildPrBody({ taskTitle, prompt, issueNumber, headBranch, baseBr
   )
   lines.push(
     '## 测试说明',
-    `- 改动在 fork 分支 \`${headBranch}\`（基线 \`${baseBranch}\`）上已完成本地单元测试`,
+    verified
+      ? `- 改动在 fork 分支 \`${headBranch}\`（基线 \`${baseBranch}\`）上已运行本地单元测试并通过（由调用方提供结果）`
+      : `- 改动位于 fork 分支 \`${headBranch}\`（基线 \`${baseBranch}\`）；本派发工作流没有运行该分支的本地单元测试，测试结论未在本工作流中验证，请由维护者与 CI 确认`,
     '- 上游 CI 与集成回归结果以 PR checks 为准',
     ''
   )
   lines.push(
     '## 清单',
     '- [x] 改动已提交到 fork 分支',
-    '- [x] 本地单元测试通过',
+    verified ? '- [x] 本地单元测试通过' : '- [ ] 本地单元测试通过（未在本工作流中验证）',
     '- [ ] CI 通过',
     '- [ ] 已确认对 base 分支无回归'
   )
@@ -245,7 +263,7 @@ export function createPullRequest(deps = {}) {
       '-c',
       'credential.helper=',
       '-c',
-      CREDENTIAL_HELPER_SNIPPET,
+      `credential.helper=${CREDENTIAL_HELPER_SNIPPET}`,
       'push',
       pushUrl,
       `refs/heads/${headBranch}:refs/heads/${headBranch}`

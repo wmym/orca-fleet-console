@@ -15,7 +15,7 @@ describe('F-741 §2.2.2 闭集的字面成员：往表里加一个值、或改�
     expect([...RECYCLE_PARAM_KEYS]).toEqual(['apply', 'taskId', 'limit', 'repo', 'allRepos'])
   })
 
-  it('RECYCLE_OUTCOMES 就这八个结局，一个不多', () => {
+  it('RECYCLE_OUTCOMES 就这九个结局，一个不多', () => {
     expect([...RECYCLE_OUTCOMES]).toEqual([
       'dry_run',
       'out_of_scope',
@@ -24,7 +24,9 @@ describe('F-741 §2.2.2 闭集的字面成员：往表里加一个值、或改�
       'branch_delete_refused',
       'remove_failed',
       'deferred_by_limit',
-      'deps_via_worktree'
+      'deps_via_worktree',
+      // PRD §3.2：扫描没读完 = 一条写命令都没发，与「读全了确实有链接」各记各的账。
+      'deps_scan_incomplete'
     ])
   })
 

@@ -312,4 +312,36 @@ describe('D50 recycle：真 git 往返（桩测不出的那一半）', () => {
     expect(out.totals).toMatchObject({ candidates: 0, recycled: 0, removeFailed: 0 })
     expect(await branchExists('fleet-agent/T-1')).toBe(false)
   })
+
+  // PRD §3.3 的真机那一半：`merge-base --is-ancestor HEAD main` 在**分离头指针**的工作树里到底答什么，
+  // 桩只能按我们的假设回答；这两条把「detach 后另起提交必须被拦」与「detach 本身不构成保留理由」
+  // 落在真 git 的登记与 ref 上。
+  it('PRD §3.3 真 git：登记的分支已并入而树里 HEAD 另起了一笔 ⇒ 跳过，工作树与分支照旧', async () => {
+    const path = await merged('T-90')
+    await git(path, ['checkout', '-q', '--detach'])
+    await commitIn(path, '只活在这份副本里')
+
+    const out = await surface().recycle({ apply: true, allRepos: true, taskId: 'T-90' })
+
+    expect(out.items[0]).toMatchObject({ disposition: 'skip', reason: 'head_not_merged' })
+    expect(out.items[0].detail).toContain('HEAD 未并入 main')
+    expect(out.totals).toMatchObject({ candidates: 0, recycled: 0, removeFailed: 0 })
+    // 拦住了才算数：登记表里那行还在、分支 ref 还在、树里那笔提交的文件也还在。
+    expect(await isRegistered('T-90')).toBe(true)
+    expect(await branchExists('fleet-agent/T-90')).toBe(true)
+    expect(await readFile(join(path, 'work.mjs'), 'utf8')).toContain('只活在这份副本里')
+  })
+
+  it('PRD §3.3 真 git：分离头指针而 HEAD 确在主线里 ⇒ 照旧回收（HEAD 复检不是 detach 黑名单）', async () => {
+    const path = await merged('T-91')
+    await commitIn(path, '已并入主线的提交')
+    await git(repo, ['merge', '-q', '--no-edit', 'fleet-agent/T-91'])
+    await git(path, ['checkout', '-q', '--detach'])
+
+    const out = await surface().recycle({ apply: true, allRepos: true, taskId: 'T-91' })
+
+    expect(out.items[0]).toMatchObject({ disposition: 'candidate', outcome: 'recycled' })
+    expect(await isRegistered('T-91')).toBe(false)
+    expect(await branchExists('fleet-agent/T-91')).toBe(false)
+  })
 })

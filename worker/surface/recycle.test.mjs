@@ -4,7 +4,7 @@
 // T-143 起，`apply:true` 还要显式选仓（repo 或 allRepos:true），所以下面凡是走执行档的用例都带
 // `allRepos: true`：那是护栏要求的授权形状，不是判据的一部分（判据一条没变）。
 
-import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -31,6 +31,9 @@ const DIRTY_GATE = `fatal: '${WT}' contains modified or untracked files, use --f
 const wtList = (...entries) => `${entries.join('\n')}\n`
 const entry = (path, branch) =>
   `worktree ${path}\nHEAD 0000000000000000000000000000000000000000\nbranch refs/heads/${branch}\n`
+/** detach 态记录（PRD §3.3）：没有 `branch` 行，git 只给 HEAD 与 `detached` 标记。 */
+const detachedEntry = (path) =>
+  `worktree ${path}\nHEAD 0000000000000000000000000000000000000000\ndetached\n`
 
 /**
  * git 应答桩：`spec` 是「命令前缀 → 应答队列」（数组按调用顺序消费，耗尽后重复末项；函数项按
@@ -114,6 +117,8 @@ const cleanWorld = (over = {}) => ({
     { stdout: wtList(entry(MAIN, 'main')) }
   ],
   'merge-base --is-ancestor fleet-agent/T-1 main': { stdout: '' },
+  // PRD §3.3：登记的分支名并入之外，还要证树里当前的 HEAD 也已并入（前缀键同时吃 `HEAD main` / `HEAD trunk`）。
+  'merge-base --is-ancestor HEAD': { stdout: '' },
   'status --porcelain --untracked-files=all': { stdout: '' },
   'diff --quiet HEAD --': { stdout: '' },
   'branch --list fleet-agent/T-1': { stdout: '' },
@@ -136,8 +141,11 @@ describe('D50 recycle：判据与命令形状（干跑 / 假脏 / -d 拒删）',
     expect(git.commands()).toEqual([
       'worktree list --porcelain',
       'merge-base --is-ancestor fleet-agent/T-1 main',
+      // PRD §3.3：分支名并入之后紧跟一次 HEAD 复检，cwd 必须是被评的那棵树（问主仓问不出树里的 HEAD）。
+      'merge-base --is-ancestor HEAD main',
       'status --porcelain --untracked-files=all'
     ])
+    expect(git.calls.map((c) => c.cwd)).toEqual([WT, MAIN, WT, WT])
     expect(out.totals).toMatchObject({ rows: 1, considered: 1, candidates: 1, skipped: 0 })
     expect(out.repos).toEqual([{ mainPath: MAIN, mainline: 'main' }])
     expect(out.items).toHaveLength(1)
@@ -202,6 +210,83 @@ describe('D50 recycle：判据与命令形状（干跑 / 假脏 / -d 拒删）',
     expect(git.commands().some((c) => c.startsWith('status'))).toBe(false)
     expect(git.writes()).toEqual([])
     expect(out.skippedByReason).toEqual({ not_merged: 1 })
+  })
+
+  /**
+   * PRD §3.3：库里那条分支「已并入」≠ 树里的 HEAD 已并入。detach 之后在树里另起的提交只存在于
+   * 这份副本，照旧走 remove 就是把它们一起删掉，而台账上写的可是「已并入 main」。
+   * 三条分别钉住：拒绝删除、detach 本身不是保留理由、探针问不出时宁可少删。
+   */
+  it('判据 1 的 HEAD 复检：登记的分支已并入而树里 HEAD 未并入（detached 另起提交）⇒ 跳过且 remove 不发', async () => {
+    const git = makeGit(
+      cleanWorld({
+        'worktree list --porcelain': [
+          { stdout: wtList(entry(MAIN, 'main'), detachedEntry(WT)) },
+          { stdout: wtList(entry(MAIN, 'main')) }
+        ],
+        'merge-base --is-ancestor HEAD': { code: 1, stderr: '' }
+      })
+    )
+    const { store } = makeStore([row()])
+    const surface = surfaceOf({ store, execFile: git.execFile, directGit: openGate })
+
+    const out = await surface.recycle({ apply: true, allRepos: true })
+
+    expect(RECYCLE_SKIP_REASONS).toContain(out.items[0].reason)
+    expect(out.items[0]).toMatchObject({ disposition: 'skip', reason: 'head_not_merged' })
+    // 短路在判据 2 之前：status 一次都不起，写命令更是零。
+    expect(git.commands()).toEqual([
+      'worktree list --porcelain',
+      'merge-base --is-ancestor fleet-agent/T-1 main',
+      'merge-base --is-ancestor HEAD main'
+    ])
+    expect(git.calls[2].cwd).toBe(WT)
+    expect(git.commands().some((c) => c.startsWith('status'))).toBe(false)
+    expect(git.writes()).toEqual([])
+    expect(out.items[0].detail).toContain('HEAD 未并入 main')
+    expect(out.items[0].detail).toContain('detach')
+    expect(out.skippedByReason).toEqual({ head_not_merged: 1 })
+  })
+
+  it('判据 1 的 HEAD 复检：detached 而 HEAD 确已并入主线 ⇒ 照旧是候选（detach 本身不是保留理由）', async () => {
+    const git = makeGit(
+      cleanWorld({
+        'worktree list --porcelain': [
+          { stdout: wtList(entry(MAIN, 'main'), detachedEntry(WT)) },
+          { stdout: wtList(entry(MAIN, 'main')) }
+        ]
+      })
+    )
+    const { store } = makeStore([row()])
+    const surface = surfaceOf({
+      store,
+      execFile: git.execFile,
+      directGit: openGate,
+      pathExists: () => false
+    })
+
+    const out = await surface.recycle({ apply: true, allRepos: true })
+
+    expect(out.items[0]).toMatchObject({ disposition: 'candidate', outcome: 'recycled' })
+    expect(git.writes()).toEqual([`worktree remove ${WT}`, `branch -d ${BRANCH}`])
+    expect(out.totals).toMatchObject({ candidates: 1, skipped: 0, recycled: 1 })
+  })
+
+  it('判据 1 的 HEAD 复检问不出（非零退出）⇒ probe_unavailable + stderr 摘要，绝不猜成已并入', async () => {
+    const git = makeGit(
+      cleanWorld({
+        'merge-base --is-ancestor HEAD': { code: 128, stderr: 'fatal: ambiguous argument HEAD' }
+      })
+    )
+    const { store } = makeStore([row()])
+    const surface = surfaceOf({ store, execFile: git.execFile, directGit: openGate })
+
+    const out = await surface.recycle({ apply: true, allRepos: true })
+
+    expect(out.items[0]).toMatchObject({ disposition: 'skip', reason: 'probe_unavailable' })
+    expect(out.items[0].detail).toContain('ambiguous argument')
+    expect(git.writes()).toEqual([])
+    expect(out.skippedByReason).toEqual({ probe_unavailable: 1 })
   })
 
   it('判据说已并入而 git 的 -d 拒删：独立结局 branch_delete_refused，绝不改用 -D 硬删', async () => {
@@ -623,6 +708,7 @@ describe('D50 recycle：判据与命令形状（干跑 / 假脏 / -d 拒删）',
           ? { stdout: wtList(entry(other, 'trunk'), entry(otherWt, 'fleet-agent/T-2')) }
           : { stdout: wtList(entry(MAIN, 'main'), entry(WT, BRANCH)) },
       'merge-base --is-ancestor fleet-agent/T-1 main': { stdout: '' },
+      'merge-base --is-ancestor HEAD': { stdout: '' },
       'merge-base --is-ancestor fleet-agent/T-2 trunk': { stdout: '' },
       'status --porcelain --untracked-files=all': { stdout: '' }
     })
@@ -657,6 +743,7 @@ describe('D50 recycle：判据与命令形状（干跑 / 假脏 / -d 拒删）',
     const git = makeGit({
       'worktree list --porcelain': winList,
       'merge-base --is-ancestor fleet-agent/T-1 main': { stdout: '' },
+      'merge-base --is-ancestor HEAD': { stdout: '' },
       'status --porcelain --untracked-files=all': { stdout: '' },
       'branch --list fleet-agent/T-1': { stdout: '' },
       'worktree remove': { stdout: '' },
@@ -792,6 +879,7 @@ const twoRepoRows = () => [
 const twoRepoWorld = () => ({
   'worktree list --porcelain': twoRepoList(),
   'merge-base --is-ancestor fleet-agent/T-1 main': { stdout: '' },
+  'merge-base --is-ancestor HEAD': { stdout: '' },
   'merge-base --is-ancestor fleet-agent/T-2 trunk': { stdout: '' },
   'status --porcelain --untracked-files=all': { stdout: '' },
   'diff --quiet HEAD --': { stdout: '' },
@@ -926,6 +1014,7 @@ describe('T-143 范围维度：repo 过滤器与 outOfScope 分账', () => {
         stdout: wtList(entry('C:/repo', 'main'), entry('C:/repo/.wt/T-1', 'fleet-agent/T-1'))
       },
       'merge-base --is-ancestor fleet-agent/T-1 main': { stdout: '' },
+      'merge-base --is-ancestor HEAD': { stdout: '' },
       'status --porcelain --untracked-files=all': { stdout: '' }
     })
     const onWin = surfaceOf({
@@ -1288,6 +1377,7 @@ describe('F-728 回收闸门：主仓链接经过工作树时拦住删除', () =
       { stdout: wtList(entry(main, 'main')) }
     ],
     'merge-base --is-ancestor fleet-agent/T-1 main': { stdout: '' },
+    'merge-base --is-ancestor HEAD': { stdout: '' },
     'status --porcelain --untracked-files=all': { stdout: '' },
     'diff --quiet HEAD --': { stdout: '' },
     'branch --list fleet-agent/T-1': { stdout: '' },
@@ -1343,10 +1433,13 @@ describe('F-728 回收闸门：主仓链接经过工作树时拦住删除', () =
       removeFailed: 0,
       deferred: 0,
       depsViaWorktree: 0,
+      // PRD §3.2 的闸门列：读全了没链接 → 0，但它必须在场，读侧不必判 undefined。
+      depsScanIncomplete: 0,
       shellsPending: 0
     })
     expect(Object.keys(resolved.totals).filter((k) => !PRISTINE_TOTAL_KEYS.includes(k))).toEqual([
       'depsViaWorktree',
+      'depsScanIncomplete',
       'shellsPending'
     ])
     expect(git.writes()).toEqual([`worktree remove ${worktreePath}`, `branch -d ${BRANCH}`])
@@ -1400,6 +1493,47 @@ describe('F-728 回收闸门：主仓链接经过工作树时拦住删除', () =
     ])
   })
 
+  // PRD §3.2 的另一半：闸门不能只信「数出来是 0」。这里拿**真 fs 形状**制造读不动——把
+  // `<main>/node_modules` 放成一个普通文件，readdir 当场 ENOTDIR。不用 vi.mock 是故意的：
+  // 要证的是「目录没被删、链接没被摘」，替身只能证文案。
+  it('主仓 node_modules 枚举失败（这里是个文件）⇒ deps_scan_incomplete，一条写命令都不发', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'fleet-f728-enotdir-'))
+    worlds.push(base)
+    const main = join(base, 'repo')
+    const worktreePath = join(main, '.wt', 'T-1')
+    await mkdir(worktreePath, { recursive: true })
+    await writeFile(join(main, 'node_modules'), 'not a directory')
+    const git = makeGit(realWorld(main, worktreePath))
+    const { store, audits } = makeStore([row({ worktreePath })])
+    const surface = surfaceOf({ store, execFile: git.execFile, directGit: openGate })
+
+    const resolved = await surface.recycle({ apply: true, allRepos: true })
+
+    expect(RECYCLE_OUTCOMES).toContain(resolved.items[0].outcome)
+    expect(resolved.items[0]).toMatchObject({
+      disposition: 'candidate',
+      outcome: 'deps_scan_incomplete',
+      directory: 'present'
+    })
+    // 命门：数不出来就不删。
+    expect(git.writes()).toEqual([])
+    expect(resolved.items[0].detail).toContain('depsScanIncomplete=')
+    expect(resolved.items[0].detail).toContain('main_modules_enotdir')
+    expect(resolved.totals).toMatchObject({
+      candidates: 1,
+      recycled: 0,
+      depsViaWorktree: 0,
+      depsScanIncomplete: 1
+    })
+    // 与 deps_via_worktree 同一条账目纪律：什么都没删就不占 recycle.apply 行。
+    expect(audits.map((a) => a.kind)).toEqual([
+      RECYCLE_AUDIT_KINDS.depsScanIncomplete,
+      RECYCLE_AUDIT_KINDS.plan
+    ])
+    expect(audits[0].detail.taskId).toBe('T-1')
+    expect(audits[0].detail.errors.length).toBeGreaterThan(0)
+  })
+
   it('主仓没有 node_modules（非 pnpm 仓）：闸门不误伤，remove + branch -d 照发', async () => {
     const { main, worktreePath } = await makeWorld({ withModules: false })
     const { git, out } = applyOf({ main, worktreePath }, [row({ worktreePath })])
@@ -1411,7 +1545,12 @@ describe('F-728 回收闸门：主仓链接经过工作树时拦住删除', () =
       directory: 'removed',
       detail: null
     })
-    expect(resolved.totals).toMatchObject({ recycled: 1, depsViaWorktree: 0 })
+    // ENOENT 是「确证没装依赖」而非「没看清」（§3.2 的豁免格），别把它算进不完整。
+    expect(resolved.totals).toMatchObject({
+      recycled: 1,
+      depsViaWorktree: 0,
+      depsScanIncomplete: 0
+    })
   })
 
   it('另一棵工作树的链接不算到这棵头上：同主仓的兄弟树不触发闸门', async () => {
@@ -1448,6 +1587,8 @@ describe('F-728 回收闸门：主仓链接经过工作树时拦住删除', () =
 // `:323` 跳过分类 / `:399` 执行档兜底），F-748 的 PENDING_SHELL_REASONS（`:103`）+ 后扫通道
 // （`:666-668`）此前在任何 *.test.mjs 里点名数为 0。逐臂靠**注入的应答形状**分家（非零退出 /
 // 成功零行 / 成功但路径不在册 / 队列第二态），全走假 execFile 与假 pathExists，不起真工作树。
+// 例外是后扫那两条：PRD §3.4 把「在册即壳」改成「在册且归属确认且在授权范围」，判的是**有没有动手**，
+// 所以那两条改用真壳（见 shellWorld），证物落在链接与 store 上。
 describe('F-752 repo_unresolved 四出口 + F-748 壳后扫通道（逐臂）', () => {
   /** 出口①/③共用的应答：git 非零退出（抛错形），stderr 里塞哨兵路径验审计不漏原文。 */
   const GIT_FAIL = `fatal: not a git repository ${MAIN}/secrets/token.env`
@@ -1531,6 +1672,7 @@ describe('F-752 repo_unresolved 四出口 + F-748 壳后扫通道（逐臂）', 
     expect(git.commands()).toEqual([
       'worktree list --porcelain',
       'merge-base --is-ancestor fleet-agent/T-1 main',
+      'merge-base --is-ancestor HEAD main',
       'status --porcelain --untracked-files=all',
       'worktree list --porcelain'
     ])
@@ -1541,21 +1683,51 @@ describe('F-752 repo_unresolved 四出口 + F-748 壳后扫通道（逐臂）', 
     expect(git.writes()).toEqual([])
   })
 
-  it('F-752 后扫通道：apply + taskId 点名 + reason 在 PENDING_SHELL_REASONS 里 → 条目留 depsShell= 证词', async () => {
+  // PRD §3.4 之后 PENDING_SHELL_REASONS 只是「目录为什么还在」的清单，不再是动手许可：许可由
+  // recycle.mjs 的 sweepHold 单独问（归属确认 + 落在授权范围）。两条用例都改用**真壳**，
+  // 证物是链接还在 / 链接被摘，而不是一段文案。
+  /** 真壳：工作树目录里只有 `node_modules`，其中两条是指向 store 的链接。 */
+  const shells = []
+  afterAll(async () => {
+    for (const dir of shells) await rm(dir, { recursive: true, force: true })
+  })
+  const shellWorld = async () => {
+    const base = await mkdtemp(join(tmpdir(), 'fleet-f752-shell-'))
+    shells.push(base)
+    const worktreePath = join(base, '.wt', 'T-1')
+    const modules = join(worktreePath, 'node_modules')
+    const store = join(base, 'store')
+    await mkdir(join(store, 'pkg-a'), { recursive: true })
+    await mkdir(join(store, 'pkg-b'), { recursive: true })
+    await mkdir(modules, { recursive: true })
+    await symlink(join(store, 'pkg-a'), join(modules, 'pkg-a'), 'dir')
+    await symlink(join(store, 'pkg-b'), join(modules, 'pkg-b'), 'dir')
+    return { worktreePath, modules, store }
+  }
+  const linkNames = async (modules) => (await readdir(modules).catch(() => [])).sort()
+
+  it('F-752 后扫通道（PRD §3.4）：repo_unresolved 问不出归属 ⇒ 保留壳并写明原因，收尾器一次都不叫', async () => {
+    const { worktreePath, modules, store } = await shellWorld()
     const git = makeGit(brokenGit)
-    const { store, audits } = makeStore([row()])
-    const surface = surfaceOf({ store, execFile: git.execFile, directGit: openGate })
+    const { store: ledger, audits } = makeStore([row({ worktreePath })])
+    const surface = surfaceOf({ store: ledger, execFile: git.execFile, directGit: openGate })
 
     const out = await surface.recycle({ apply: true, allRepos: true, taskId: 'T-1' })
 
     expect(out.items[0]).toMatchObject({ reason: 'repo_unresolved' })
-    // 只断形状：桩打向不存在的路径，links/dirs 的数不是本单口径（recycle.mjs 的调用点不传 options）。
-    expect(out.items[0].detail).toContain('depsShell=')
-    expect(out.totals).toMatchObject({ skipped: 1, candidates: 0, dirPending: 0 })
+    expect(out.items[0].detail).toContain('保留依赖壳')
+    expect(out.items[0].detail).toContain('归属')
+    // 收尾器根本没跑，所以条目上不该出现它的证词。
+    expect(out.items[0].detail).not.toContain('depsShell=')
+    // 命门：壳里两条链接一根没动。
+    expect(await linkNames(modules)).toEqual(['pkg-a', 'pkg-b'])
+    expect((await lstat(join(modules, 'pkg-a'))).isSymbolicLink()).toBe(true)
+    expect(out.totals).toMatchObject({ skipped: 1, candidates: 0, dirPending: 0, shellsPending: 0 })
     expect(git.writes()).toEqual([])
     const skipped = audits.find((a) => a.kind === RECYCLE_AUDIT_KINDS.skipped)
-    expect(skipped.detail).toMatchObject({ taskId: 'T-1', branch: BRANCH, worktreePath: WT })
+    expect(skipped.detail).toMatchObject({ taskId: 'T-1', branch: BRANCH, worktreePath })
     expect(skipped.detail.reason).toBe('repo_unresolved')
+    // 审计行的键集仍是 4：§3.4 的说明只进返回体，不往台账行里塞新键。
     expect(Object.keys(skipped.detail)).toHaveLength(4)
     // 哨兵（:707 那族的做法）：git 的 stderr 原文与后扫证词都进不了审计行，只进返回体。
     const json = JSON.stringify(audits)
@@ -1564,16 +1736,21 @@ describe('F-752 repo_unresolved 四出口 + F-748 壳后扫通道（逐臂）', 
     expect(json).not.toContain('depsShell=')
   })
 
-  it('F-752 后扫通道的集合另一员：worktree_unregistered（目录在）同样留 depsShell= 证词', async () => {
-    // 这一条从 :332 进集合（元数据在册表里没这行、目录还在），与上一条的 :323 不同源。
+  it('F-752 后扫通道的集合另一员：归属确认且在范围内 ⇒ 后扫照跑，壳收掉而 store 一根汗毛都不动', async () => {
+    // 这一条从 :332 进集合（元数据在册表里没这行、目录还在），与上一条的 :323 不同源；
+    // 许可的正面证据只能由它给——少了这条，把 sweepHold 写成「一律不动」也全绿。
+    const { worktreePath, modules, store } = await shellWorld()
     const git = makeGit({ 'worktree list --porcelain': { stdout: wtList(entry(MAIN, 'main')) } })
-    const { store } = makeStore([row()])
-    const surface = surfaceOf({ store, execFile: git.execFile, directGit: openGate })
+    const { store: ledger } = makeStore([row({ worktreePath })])
+    const surface = surfaceOf({ store: ledger, execFile: git.execFile, directGit: openGate })
 
     const out = await surface.recycle({ apply: true, allRepos: true, taskId: 'T-1' })
 
     expect(out.items[0]).toMatchObject({ reason: 'worktree_unregistered' })
-    expect(out.items[0].detail).toContain('depsShell=')
+    expect(out.items[0].detail).toMatch(/^depsShell=/)
+    expect(await linkNames(modules)).toEqual([])
+    // 只吃壳：链接背后的 store 目录必须还在（顺着链接删就是 F-728 那类事故的镜像）。
+    expect(await readdir(join(store, 'pkg-a'))).toEqual([])
     expect(out.totals.dirPending).toBe(0)
     expect(git.writes()).toEqual([])
   })

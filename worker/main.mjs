@@ -37,6 +37,10 @@
  *   `fleet-console` 是单段名、不是合法 qualified key（恰好 `publisher.id` 两段才算，
  *   plugin-tab-key.ts:6-12），不会与任何插件的 `<publisher>.<id>` 目录冲突，所以 DB 落在
  *   `<ORCA_USER_DATA_PATH>/plugins-data/fleet-console/fleet.db`，可用 FLEET_CONSOLE_DATA_DIR 覆盖。
+ * G6.3（PRD §6.3）：生产里 worker 进程拿不到 FLEET_CONSOLE_*（宿主拉起 worker 时不转发），所以
+ *   数据目录 / headless 档位 / 派发失败窗口改走受支持的配置通道读：`orca.settings.get` 优先、
+ *   `orca.storage.get` 兜底（与 globalLimit 同一套做法）。env 仍然生效，保留给测试与手工启动，
+ *   优先级 overrides > settings/storage > env > 默认；通道读不到就退回原口径，不影响 activate。
  */
 
 import { mkdirSync } from 'node:fs'
@@ -114,6 +118,16 @@ const DEFAULT_PROJECT_LIMIT = 3
 const DEFAULT_GLOBAL_LIMIT = 8
 /** globalLimit 的 settings 键：orca.storage KV（JSON 数字；插件 settings schema 尚未声明）。 */
 export const GLOBAL_LIMIT_STORAGE_KEY = 'globalLimit'
+/**
+ * G6.3（PRD §6.3）：这三项此前只有 `FLEET_CONSOLE_*` 环境变量一条路，而 worker 由宿主拉起、
+ * 拉起方不转发我们的环境变量，生产里等于「文档写了开关、实际拧不动」。改走插件自有配置通道——
+ * `orca.settings.get` 优先（只回 manifest 声明过的键），读不到再退 `orca.storage` KV
+ * （globalLimit 的先例：storage 不需要在 orca-plugin.json 声明键）。
+ * 键名两个通道共用，并与 env 变量名一词对应，排查时不用查表。
+ */
+export const DATA_DIR_STORAGE_KEY = 'dataDir'
+export const HEADLESS_MODEL_STORAGE_KEY = 'headlessModel'
+export const DISPATCH_FAILURE_WINDOW_STORAGE_KEY = 'dispatchFailureWindowMs'
 const DEFAULT_POLL_INTERVAL_MS = 10_000
 /** fleet.why 决策链条数上限（新→旧，PRD F-602）。 */
 const WHY_CHAIN_MAX = 100
@@ -479,11 +493,71 @@ async function resolveGlobalLimit(orca, overrides = {}) {
 }
 
 /**
- * 解析插件自有 SQLite 库路径。测试与部署可用 FLEET_CONSOLE_DATA_DIR 覆盖目录。
+ * 从插件配置通道读一个键（G6.3）。两个通道都试，先 settings 后 storage：
+ * - `orca.settings.get(key)`：宿主声明式设置面。真机缺口——manifest 里只声明了
+ *   `allowLocalDirectGit`，未声明的键宿主根本不会回值，所以它只当「以后声明了就用」的优选项。
+ * - `orca.storage.get(key)`：插件自有 KV（globalLimit 的先例），不需要声明，是生产实际生效那条。
+ * 任一通道缺失/抛错/返回 null 都继续往下走；全拿不到就返回 undefined，让调用方回落 env/默认。
+ * @param {unknown} orca
+ * @param {string} key
+ * @returns {Promise<unknown>}
+ */
+async function readPluginSetting(orca, key) {
+  const host = /** @type {any} */ (orca)
+  const sources = [
+    { owner: host?.settings, read: host?.settings?.get },
+    { owner: host?.storage, read: host?.storage?.get }
+  ]
+  for (const source of sources) {
+    if (typeof source.read !== 'function') continue
+    try {
+      const value = await source.read.call(source.owner, key)
+      if (value !== null && value !== undefined) return value
+    } catch {
+      // 配置通道坏了不能让 worker 起不来：换个通道 / 退回 env（与 resolveGlobalLimit 同一口径）。
+    }
+  }
+  return undefined
+}
+
+/**
+ * 读生产配置通道里的三项（G6.3）：数据目录、无头模型档位、派发失败观察窗口。
+ * 只做「类型清洗」，不判优先级——优先级在各 resolve 里（测试 overrides > settings/storage >
+ * env > 默认），这样纯函数仍能脱离宿主单测。
+ *
+ * WHY 先判类型再交下游：storage 是 JSON KV，用户能塞进任何形状。数字 42 当 dataDir 会让
+ * `join(42)` 抛 TypeError 把 activate 打死；布尔 true 过 `Number(true)===1` 会把窗口变成 1ms；
+ * 模型档位经 `String(42)` 会变成 '42' 这种「看着像档位」的脏值，而它最终拼进 `-m <值>` 交给
+ * 带 bypass_permissions 的一行命令（D33/D35 的担忧正在这条路上）。非法形状一律当「没配」。
+ * @param {unknown} orca
+ * @returns {Promise<{ dataDir?: string, headlessModel?: string, dispatchFailureWindowMs?: number|string }>}
+ */
+export async function readWorkerConfig(orca) {
+  /** @type {{ dataDir?: string, headlessModel?: string, dispatchFailureWindowMs?: number|string }} */
+  const config = {}
+  const dataDir = await readPluginSetting(orca, DATA_DIR_STORAGE_KEY)
+  if (typeof dataDir === 'string' && dataDir.trim() !== '') config.dataDir = dataDir
+  const headlessModel = await readPluginSetting(orca, HEADLESS_MODEL_STORAGE_KEY)
+  if (typeof headlessModel === 'string') config.headlessModel = headlessModel
+  const window = await readPluginSetting(orca, DISPATCH_FAILURE_WINDOW_STORAGE_KEY)
+  if (typeof window === 'number' && Number.isFinite(window)) config.dispatchFailureWindowMs = window
+  else if (typeof window === 'string' && window.trim() !== '') {
+    config.dispatchFailureWindowMs = window
+  }
+  return config
+}
+
+/**
+ * 解析插件自有 SQLite 库路径。生产可用配置通道的 `dataDir`（G6.3）指定目录，其次
+ * FLEET_CONSOLE_DATA_DIR 环境变量（测试/手工启动仍走这条路）；两者都没有才按宿主用户数据目录
+ * 或 tmpdir 兜底。overrides.dbPath 在这些之前（见 activate）。
  * @param {NodeJS.ProcessEnv|Record<string, string|undefined>} [env]
+ * @param {string|undefined} [settingDataDir] 配置通道读到的目录（优先于 env）
  * @returns {string}
  */
-export function resolveDbPath(env = process.env) {
+export function resolveDbPath(env = process.env, settingDataDir = undefined) {
+  const setting = typeof settingDataDir === 'string' ? settingDataDir.trim() : ''
+  if (setting !== '') return join(setting, 'fleet.db')
   const dataDir =
     env.FLEET_CONSOLE_DATA_DIR ??
     (env.ORCA_USER_DATA_PATH
@@ -493,15 +567,16 @@ export function resolveDbPath(env = process.env) {
 }
 
 /**
- * 解析派发失败观察窗口（毫秒）。默认 DISPATCH_FAILURE_WINDOW_MS（60000）；可用
- * FLEET_CONSOLE_DISPATCH_FAILURE_WINDOW_MS 覆盖，overrides 优先于环境变量。
+ * 解析派发失败观察窗口（毫秒）。默认 DISPATCH_FAILURE_WINDOW_MS（60000）；生效顺序
+ * overrides（测试/接线）→ 配置通道 settings/storage（G6.3）→ FLEET_CONSOLE_DISPATCH_FAILURE_WINDOW_MS。
  * 0 或负数表示关闭整条检测（D29 运行期开关）：调度器与 runner 都短路，不读终端。
  * @param {Record<string, string|undefined>} [env]
  * @param {number|string|undefined} [override]
+ * @param {number|string|undefined} [setting] settings/storage 通道的值（优先于 env）
  * @returns {number}
  */
-export function resolveDispatchFailureWindowMs(env = process.env, override) {
-  const raw = override ?? env.FLEET_CONSOLE_DISPATCH_FAILURE_WINDOW_MS
+export function resolveDispatchFailureWindowMs(env = process.env, override, setting) {
+  const raw = override ?? setting ?? env.FLEET_CONSOLE_DISPATCH_FAILURE_WINDOW_MS
   if (raw === undefined || raw === null || raw === '') return DISPATCH_FAILURE_WINDOW_MS
   const parsed = typeof raw === 'number' ? raw : Number(raw)
   return Number.isFinite(parsed) ? parsed : DISPATCH_FAILURE_WINDOW_MS
@@ -526,9 +601,11 @@ export const WORKER_STARTED_AUDIT_KIND = 'worker.started'
 export const WORKER_STOPPED_AUDIT_KIND = 'worker.stopped'
 
 /**
- * 解析无头派发的模型档位并交代脏值（D33 加形态约束，D35 加 reason 与 `-` 前缀拒绝）。
- * 默认 DEFAULT_HEADLESS_MODEL（Efficient 经济档）；可用 FLEET_CONSOLE_HEADLESS_MODEL 覆盖，
- * overrides 优先于环境变量；未设直接回落且不记审计，显式空值回落记 `reason:'empty'`。
+ * 解析无头派发的模型档位并交代脏值（D33 加形态约束，D35 加 reason 与 `-` 前缀拒绝，
+ * G6.3 加 settings/storage 通道）。
+ * 默认 DEFAULT_HEADLESS_MODEL（Efficient 经济档）；生效顺序 overrides（测试/接线）→
+ * 配置通道 settings/storage → FLEET_CONSOLE_HEADLESS_MODEL；未设直接回落且不记审计，
+ * 显式空值回落记 `reason:'empty'`。
  *
  * WHY 形态约束（HEADLESS_MODEL_SHAPE，见 orca-runner）：值来自进程环境，而它会被拼成
  * `-m <值>` 的裸 token 交给宿主 shell 执行的一行命令，且该命令带 bypass_permissions。
@@ -538,10 +615,11 @@ export const WORKER_STOPPED_AUDIT_KIND = 'worker.stopped'
  * 模型名的**有效性**仍由 CLI 校验——候选清单随版本变，写死白名单会挡新档位。
  * @param {Record<string, string|undefined>} [env]
  * @param {string|undefined} [override]
+ * @param {string|undefined} [setting] settings/storage 通道的值（优先于 env，见 G6.3）
  * @returns {{ model: string, rejected: string|null, reason: 'empty'|'shape'|null }}
  */
-export function resolveHeadlessModelDecision(env = process.env, override) {
-  const raw = override ?? env.FLEET_CONSOLE_HEADLESS_MODEL
+export function resolveHeadlessModelDecision(env = process.env, override, setting) {
+  const raw = override ?? setting ?? env.FLEET_CONSOLE_HEADLESS_MODEL
   if (raw === undefined || raw === null) {
     return { model: DEFAULT_HEADLESS_MODEL, rejected: null, reason: null }
   }
@@ -1151,9 +1229,12 @@ async function resolveAgentEventTaskId(store, payload) {
   // 每类键只比最近一条 launched 的对应字段；最近一条完全没有这类字段时才退回扫历史。
   const anchor = (launched, fields) =>
     fields.some((field) => nonEmpty(launched[0][field]) !== null) ? [launched[0]] : launched
-  const findHit = (eventKeys, fields) => {
+  /** 该任务当前回合拿不拿得出终端身份去比（拿得出却没比上 ⇒ 事件来自别的终端，见 G6.4）。 */
+  const terminalComparable = (launched) =>
+    ['paneKey', 'terminalId'].some((field) => nonEmpty(launched[0][field]) !== null)
+  const findHit = (pool, eventKeys, fields) => {
     if (eventKeys.length === 0) return null
-    for (const candidate of candidates) {
+    for (const candidate of pool) {
       for (const launchedPayload of anchor(candidate.launched, fields)) {
         for (const field of fields) {
           const value = nonEmpty(launchedPayload[field])
@@ -1163,7 +1244,18 @@ async function resolveAgentEventTaskId(store, payload) {
     }
     return null
   }
-  return findHit(terminalKeys, ['paneKey', 'terminalId']) ?? findHit(workspaceKeys, ['runId'])
+  const terminalHit = findHit(candidates, terminalKeys, ['paneKey', 'terminalId'])
+  if (terminalHit !== null) return terminalHit
+  // G6.4（PRD §6.4）：事件自带终端身份、且某任务的当前回合也有终端身份可比，却没比上——
+  // 说明这事件来自该任务的**旧终端**（续跑换了 pane）。此时不许再用 workspace 键把它兜回该任务：
+  // launched.runId 是 orca 工作区身份，续跑前后同工作区必然相同，兜底等于把旧回合的 done
+  // 记到新回合头上（误收口正在干活的任务）。因此 workspace 兜底只对「比对不成」的任务开放：
+  // 事件根本没给终端键，或该任务当前回合没落终端身份（历史 launch_failed / 无 pane 的宿主）。
+  const workspacePool =
+    terminalKeys.length === 0
+      ? candidates
+      : candidates.filter((candidate) => !terminalComparable(candidate.launched))
+  return findHit(workspacePool, workspaceKeys, ['runId'])
 }
 
 /**
@@ -1251,7 +1343,10 @@ export default async function activate(orca, overrides = {}) {
   bindDirectGitPolicy(overrides.directGitReader ?? orca)
   const host = overrides.host ?? createOrcaHost(orca)
 
-  const dbPath = overrides.dbPath ?? resolveDbPath()
+  // G6.3：生产配置通道（settings 优先、storage 兜底）先读一次，后面三处都用它。
+  // 读不到就是 undefined，各 resolve 自动退回 env/默认——activate 绝不因配置面坏了而起不来。
+  const workerConfig = await readWorkerConfig(orca)
+  const dbPath = overrides.dbPath ?? resolveDbPath(process.env, workerConfig.dataDir)
   const opened =
     overrides.store !== undefined
       ? { store: overrides.store, kind: 'injected', fallbackReason: null }
@@ -2245,7 +2340,12 @@ export default async function activate(orca, overrides = {}) {
   const schedulerRetryDelay = overrides.schedulerRetryDelay ?? defaultSchedulerRetryDelay
   // D33：模型覆盖值来自进程环境，形态不合口径就回落默认并留一条可对账的审计。
   // D35：detail 不再抄脏值原文（可能含 shell 元字符），改记 reason + 长度 + 掩码摘要。
-  const headlessModelChoice = resolveHeadlessModelDecision(process.env, overrides.headlessModel)
+  // G6.3：取值顺序 overrides > settings/storage 通道 > env，审计里的 from 说清是谁给的档位。
+  const headlessModelChoice = resolveHeadlessModelDecision(
+    process.env,
+    overrides.headlessModel,
+    workerConfig.headlessModel
+  )
   if (headlessModelChoice.rejected !== null) {
     const summary = summarizeHeadlessModelRejection(headlessModelChoice.rejected)
     await safeAudit(store, HEADLESS_MODEL_REJECTED_AUDIT_KIND, {
@@ -2258,7 +2358,9 @@ export default async function activate(orca, overrides = {}) {
       from:
         overrides.headlessModel !== undefined && overrides.headlessModel !== null
           ? 'overrides'
-          : 'env'
+          : workerConfig.headlessModel !== undefined
+            ? 'settings'
+            : 'env'
     })
   }
   // ── F-712 一句话派发的理解面（T-163，契约见 shared/fleet-protocol.mjs 的 REQUESTS.draftTask）──
@@ -2309,7 +2411,8 @@ export default async function activate(orca, overrides = {}) {
     globalLimit: await resolveGlobalLimit(orca, overrides),
     dispatchFailureWindowMs: resolveDispatchFailureWindowMs(
       process.env,
-      overrides.dispatchFailureWindowMs
+      overrides.dispatchFailureWindowMs,
+      workerConfig.dispatchFailureWindowMs
     ),
     headlessModel: headlessModelChoice.model,
     autoSalvage,
@@ -2615,8 +2718,18 @@ export function createInMemoryFleetStore() {
       }
       const from = row.status
       row.status = to
-      if (to === 'running' && !row.startedAt) row.startedAt = nowIso()
-      if (to === 'done' || to === 'failed') row.finishedAt = nowIso()
+      // G6.5（PRD §6.5）：时间戳规则必须与 sqlite 版逐字一致（进 queued 清、进 running 记**新**
+      // 开始、进 done/failed 记结束）。旧口径 `to === 'running' && !row.startedAt` 让第二轮 claim
+      // 沿用首轮开始时刻，墙钟超时（F-301 按 startedAt 算 elapsedMs）因此在降级路径上提前触发；
+      // queued 又不清 finishedAt，重排任务还带着上一轮的结束时间。
+      if (to === 'queued') {
+        row.startedAt = null
+        row.finishedAt = null
+      } else if (to === 'running') {
+        row.startedAt = nowIso()
+      } else if (to === 'done' || to === 'failed') {
+        row.finishedAt = nowIso()
+      }
       touch(row)
       await store.appendEvent(taskId, 'transition', {
         from,

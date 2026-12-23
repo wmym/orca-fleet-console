@@ -253,9 +253,14 @@ describe('createChangeSummaryArchiver（轮询归档）', () => {
     base: 'abc1234'
   }
   const launched = [{ kind: 'launched', runId: 'R-9', payload: { runId: IDENTITY_WS } }]
-  /** D36 的形状：一条「0 提交 · 无改动统计」的概要事件（真机 T-95 的 EV 3616）。 */
+  /**
+   * D36 的形状：一条「0 提交 · 无改动统计」的概要事件（真机 T-95 的 EV 3616）。
+   * 归档器写概要时总是带上当时的 run 归属（appendEvent 第 4 参），所以测试里的概要同样要有——
+   * G6.6 之后这份归属就是「本轮 vs 历史」的分界线。
+   */
   const zeroSummary = (atMs, revision = 1) => ({
     kind: CHANGE_SUMMARY_EVENT_KIND,
+    runId: 'R-9',
     payload: {
       text: '变更概要：0 个提交 · 无改动统计（相对 abc1234）',
       commits: [],
@@ -330,7 +335,10 @@ describe('createChangeSummaryArchiver（轮询归档）', () => {
   })
 
   it('写一次即止：时间线已有 change_summary 就不再 spawn git', async () => {
-    const store = makeStore([row], [...launched, { kind: CHANGE_SUMMARY_EVENT_KIND, payload: {} }])
+    const store = makeStore([row], [
+      ...launched,
+      { kind: CHANGE_SUMMARY_EVENT_KIND, runId: 'R-9', payload: {} }
+    ])
     const collectCommits = vi.fn(async () => ['feat: 甲'])
     const out = await summaryArchiver({ store, collectCommits })()
     expect(out).toEqual({ candidates: 1, attempted: 0, archived: 0 })
@@ -382,7 +390,10 @@ describe('createChangeSummaryArchiver（轮询归档）', () => {
     ]) {
       const store = makeStore(
         [row],
-        [...launched, { kind: CHANGE_SUMMARY_EVENT_KIND, payload, at: iso(T0 - 86_400_000) }]
+        [
+          ...launched,
+          { kind: CHANGE_SUMMARY_EVENT_KIND, runId: 'R-9', payload, at: iso(T0 - 86_400_000) }
+        ]
       )
       stores.push(store)
       // 冷却早已过期（事件是一天前的），挡住的只能是「这是终稿」这条判据。
@@ -476,6 +487,133 @@ describe('createChangeSummaryArchiver（轮询归档）', () => {
     for (const call of store.appendEvent.mock.calls) {
       expect(call[2]).toMatchObject({ revision: 2, refreshed: true })
     }
+  })
+
+  /**
+   * G6.6：上一轮（R-9）写的概要是历史证据，不能当新一轮（R-10）的闸门。
+   * launched 排成「旧→新」两轮，本轮归属按 run_id 列的最后一条算。
+   */
+  const launchedRound2 = [
+    { kind: 'launched', runId: 'R-9', payload: { runId: IDENTITY_WS } },
+    { kind: 'launched', runId: 'R-10', payload: { runId: IDENTITY_WS } }
+  ]
+
+  it('G6.6 跨 run 不误挡：上一轮已写满 maxRevisions，新一轮照样出第一条（带当前 runId、revision 从 1 起）', async () => {
+    const oldRun = Array.from({ length: CHANGE_SUMMARY_MAX_REVISIONS }, (_, i) =>
+      zeroSummary(T0 - 3_600_000 - i * 1000, i + 1)
+    )
+    const store = makeStore([row], [...oldRun, ...launchedRound2])
+    const collectCommits = vi.fn(async () => ['feat: 新一轮'])
+    const out = await summaryArchiver({ store, collectCommits, now: () => T0 })()
+    expect(out).toEqual({ candidates: 1, attempted: 1, archived: 1 })
+    expect(collectCommits).toHaveBeenCalledTimes(1)
+    expect(store.appendEvent).toHaveBeenCalledTimes(1)
+    const [taskId, kind, payload, opts] = store.appendEvent.mock.calls[0]
+    expect([taskId, kind, opts]).toEqual(['T-1', CHANGE_SUMMARY_EVENT_KIND, { runId: 'R-10' }])
+    expect(payload.revision).toBe(1)
+    expect('refreshed' in payload).toBe(false)
+  })
+
+  it('G6.6 上一轮的终稿概要不挡新一轮：本轮还没写过就该采一次', async () => {
+    // 旧轮那条拿到过提交（settled=true）——旧实现会直接 continue，新一轮永远没有读数。
+    const settledOld = {
+      kind: CHANGE_SUMMARY_EVENT_KIND,
+      runId: 'R-9',
+      payload: { commitCount: 2, diffStat: '4 files changed', revision: 1 },
+      at: iso(T0 - 86_400_000)
+    }
+    const store = makeStore([row], [settledOld, ...launchedRound2])
+    const out = await summaryArchiver({
+      store,
+      collectCommits: async () => ['fix: 补漏'],
+      now: () => T0
+    })()
+    expect(out).toEqual({ candidates: 1, attempted: 1, archived: 1 })
+    expect(store.appendEvent.mock.calls[0][3]).toEqual({ runId: 'R-10' })
+  })
+
+  it('G6.6 冷却与上限只算当前 run：本轮刚写过仍被挡，旧轮再新鲜也挡不住新一轮首条', async () => {
+    const fresh = (runId, revision = 1) => ({ ...zeroSummary(T0, revision), runId })
+    const collectCommits = vi.fn(async () => [])
+    // 旧轮那条就是「此刻」写的：新一轮不受它约束（跨 run 不误挡的冷却版）。
+    const crossRun = makeStore([row], [fresh('R-9'), ...launchedRound2])
+    expect(await summaryArchiver({ store: crossRun, collectCommits, now: () => T0 })()).toEqual({
+      candidates: 1,
+      attempted: 1,
+      archived: 1
+    })
+    expect(crossRun.appendEvent.mock.calls[0][3]).toEqual({ runId: 'R-10' })
+    // 本轮自己刚写过一条 0 提交：刷新冷却生效，attempted 归 0。
+    const sameRun = makeStore([row], [...launchedRound2, fresh('R-10')])
+    expect(await summaryArchiver({ store: sameRun, collectCommits, now: () => T0 })()).toEqual({
+      candidates: 1,
+      attempted: 0,
+      archived: 0
+    })
+    // 本轮攒满 maxRevisions：封顶按本轮计数，与旧轮有几条无关。
+    const sameRunCapped = makeStore([row], [
+      ...launchedRound2,
+      ...Array.from({ length: CHANGE_SUMMARY_MAX_REVISIONS }, (_, i) => fresh('R-10', i + 1))
+    ])
+    expect(
+      await summaryArchiver({ store: sameRunCapped, collectCommits, now: () => T0 + 86_400_000 })()
+    ).toEqual({ candidates: 1, attempted: 0, archived: 0 })
+  })
+
+  it('G6.6 历史摘要原样保留：归档器只 append，不改写也不删除旧 run 的那几条', async () => {
+    const oldRun = [zeroSummary(T0 - 86_400_000, 1), zeroSummary(T0 - 72_000_000, 2)]
+    const events = [...oldRun, ...launchedRound2]
+    const store = makeStore([row], events)
+    await summaryArchiver({ store, collectCommits: async () => ['feat: 甲'], now: () => T0 })()
+    expect(store.appendEvent).toHaveBeenCalledTimes(1)
+    // 旧事件对象一个都没被动过（同引用、同 payload、同 run 归属）。
+    for (const [index, event] of oldRun.entries()) {
+      expect(events[index]).toBe(event)
+      expect(event.runId).toBe('R-9')
+      expect(event.payload.revision).toBe(index + 1)
+    }
+    expect(store.appendEvent.mock.calls[0][2].revision).toBe(1)
+  })
+
+  it('G6.6 老库口径不退化：launched 也没有 run 列时，未盖章的概要仍算本轮（继续封顶与冷却）', async () => {
+    const legacyLaunched = [{ kind: 'launched', payload: { runId: IDENTITY_WS } }]
+    const legacySummary = (revision) => ({
+      ...zeroSummary(T0 - 3_600_000, revision),
+      runId: undefined
+    })
+    const collectCommits = vi.fn(async () => [])
+    const store = makeStore([row], [...legacyLaunched, legacySummary(1), legacySummary(2)])
+    expect(await summaryArchiver({ store, collectCommits, now: () => T0 })()).toEqual({
+      candidates: 1,
+      attempted: 1,
+      archived: 1
+    })
+    expect(store.appendEvent.mock.calls[0][3]).toEqual({ runId: null })
+    expect(store.appendEvent.mock.calls[0][2].revision).toBe(3)
+    // 三条已满 → 同一 run 组封顶。
+    const capped = makeStore([row], [
+      ...legacyLaunched,
+      legacySummary(1),
+      legacySummary(2),
+      legacySummary(3)
+    ])
+    expect(await summaryArchiver({ store: capped, collectCommits, now: () => T0 })()).toEqual({
+      candidates: 1,
+      attempted: 0,
+      archived: 0
+    })
+  })
+
+  it('G6.6 混合存量（概要没盖章、launched 已盖章）：按「本轮还没写过」补一次，读数归到当前 run', async () => {
+    const store = makeStore([row], [...launchedRound2, { ...zeroSummary(T0), runId: undefined }])
+    const out = await summaryArchiver({
+      store,
+      collectCommits: async () => ['feat: 甲'],
+      now: () => T0
+    })()
+    expect(out).toEqual({ candidates: 1, attempted: 1, archived: 1 })
+    expect(store.appendEvent.mock.calls[0][3]).toEqual({ runId: 'R-10' })
+    expect(store.appendEvent.mock.calls[0][2].revision).toBe(1)
   })
 
   it('changeSummaryLooksSettled 判据：只有「commitCount 恰为 0 且无 diffStat」才允许刷新', () => {
@@ -658,6 +796,7 @@ describe('createChangeSummaryArchiver（轮询归档）', () => {
         ...launched,
         {
           kind: CHANGE_SUMMARY_EVENT_KIND,
+          runId: 'R-9',
           payload: {
             commitCount: 0,
             diffStat: null,
@@ -683,6 +822,7 @@ describe('createChangeSummaryArchiver（轮询归档）', () => {
         ...launched,
         {
           kind: CHANGE_SUMMARY_EVENT_KIND,
+          runId: 'R-9',
           payload: { commitCount: 0, diffStat: null },
           at: iso(T0 - 86_400_000)
         }

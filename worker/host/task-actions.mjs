@@ -24,7 +24,7 @@
  * | cancel  | pending_approval/queued/running/paused/wait_review | → failed（reason 'cancelled_by_user'） | 人工终止通道；状态机没有 cancelled，终态复用 failed；done/failed 不许取消（failed 走带答复重跑）。已派发过则关任务终端止血（失败只记 audit 不回滚），落 F-405 回收提示，不触发 PR/合并/删 worktree |
  * | resume  | paused/failed   | → queued           | 纯迁移 + 记账，不碰终端；scheduler 重新 claim（failed→queued 是 F-404 的人工重试入口，见 resumeTask） |
  * | inject  | 有 launched 记录 且 这一轮（同一条 `run_id` 链）还没结束 | 状态不变  | terminal.sendText 注入文本；轮次已结束（TURN_ENDED_TASK_STATUSES / 本回合 `run_id` 链上出现 TURN_ENDED_EVENT_KINDS；无 `run_id` 列才退回「最近一条 launched 之后」顺序判据）则报错拒发、不落 task.injected（F-731 × F-733） |
- * | answer  | paused          | → queued            | 先注入文本再带答复复用（重新入队，reason 'answered'） |
+ * | answer  | paused          | → queued            | 不注入终端（G6.2：调度器 resume 会再投一次 detail.text，双投递会让 agent 重做）：答复随 transition 的 detail.text 落库，reason 'answered' |
  * | answer  | failed          | → queued            | 不注入终端（进程已退出）：答复随 transition 的 detail.text 落库，由调度器取作新 prompt（reason 'resumed_by_user'，F-404 × F-206） |
  * | focus   | 非 pending_approval | 状态不变        | 视图动作：terminal.focus 聚焦最近 launched 的终端（F-503） |
  * | markSeen| 任意            | 状态不变            | 清 observer 的 unseen 内存标记（快照层 overlay） |
@@ -839,7 +839,7 @@ async function findTaskByKey(store, projectId, key) {
  * @param {import('../../shared/fleet-store-contract.mjs').FleetStoreContract} deps.store store 契约实现
  * @param {{ snapshot: () => Promise<unknown>, emit: () => Promise<unknown>,
  *   clearSeen?: (taskId: string) => void }} deps.observer observer（快照来源 + 推送通道 + unseen 标记）
- * @param {import('./orca-host.mjs').FleetOrcaHost} deps.host host 桥（inject/answer 的 terminal.sendText）
+ * @param {import('./orca-host.mjs').FleetOrcaHost} deps.host host 桥（inject 的 terminal.sendText、pause/cancel 的 terminal.close；answer 自 G6.2 起不碰终端）
  * @param {() => Promise<string|null|undefined>} [deps.githubTokenProvider] GitHub token 运行时注入点
  *   （PR 通道用）。宿主侧目前没有 secrets/settings 读取 API（见 orca-host.mjs 的 host call 面），
  *   因此由 main 会话接线：实现里直接读宿主提供的凭据来源（如环境/宿主后续新增的 secrets host call），
@@ -1322,14 +1322,19 @@ export function createTaskActions({
     /** @type {{ timeoutSec?: number }} */
     const extra = {}
     if (params.timeoutSec !== undefined && params.timeoutSec !== null) {
+      // G6.1（PRD §6.1）：必须是**正整数秒**。旧口径「有限数 >0 再 Math.round」会把 0.4 收进来
+      // 归成 0，等于发一条「立刻超时」的墙钟护栏（scheduler 按 timeoutSec*1000 判 F-301 超时）；
+      // '90' 这类字符串也会被静默改写。宁可让调用方拿到 invalid_params，也不落一个语义变味的行。
       if (
         typeof params.timeoutSec !== 'number' ||
-        !Number.isFinite(params.timeoutSec) ||
+        !Number.isInteger(params.timeoutSec) ||
         params.timeoutSec <= 0
       ) {
-        throw new Error('fleet.createTask: timeoutSec 必须是正数（秒）')
+        throw new Error(
+          'fleet.createTask: timeoutSec 必须是正整数（秒）：非数字、非整数、0、负数、NaN、Infinity 一律拒绝'
+        )
       }
-      extra.timeoutSec = Math.round(params.timeoutSec)
+      extra.timeoutSec = params.timeoutSec
     }
     if (params.base !== undefined && params.base !== null) {
       if (typeof params.base !== 'string') {
@@ -1823,7 +1828,7 @@ export function createTaskActions({
    * 人工续跑（不带文本的纯重试）：paused→queued 与 failed→queued 两条入口。
    * F-404 后半——状态机（shared/fleet-core.mjs TASK_TRANSITIONS）一直留着 failed→queued 这条
    * 「唯一的失败复用通道」，但动作表面先于状态机把自己关在 paused 里，驳回后的任务只能重开单。
-   * 两条入口都不碰终端：failed 的进程已退出，注入文本是骗人的成功；paused 的注入归 answer。
+   * 两条入口都不碰终端：不带文本就没有可交付的答复，answer 才有 detail.text（G6.2 起 paused 也只走那条通道）。
    * 熔断（F-306「连续失败后不再**自动**重试」）判定只在调度器，本入口不看任何连败状态，
    * 人工重试始终放行。
    * @param {import('../../shared/fleet-store-contract.mjs').TaskRow} task
@@ -1864,12 +1869,15 @@ export function createTaskActions({
    * inject / answer 共用入口。
    * - inject：只注入文本，无状态迁移，但**动手前先判「这一轮还在不在」**（F-731：轮次已结束就报错，
    *   见 turnEndedSignal）——过去的「任何状态都行」是假绿投递的来源。
-   * - answer + paused：文本注入还活着的终端，再 paused→queued（reason 'answered'）。
-   * - answer + failed：不注入——终端里的进程已退出，sendText 只会静默丢失（看板显示「已答复」
-   *   而 agent 从没读到，比报错更坏）。答复随入队迁移落进 transition 的 detail.text，
-   *   由调度器在续跑派发时作为新 prompt 交给 runner（复用同一 worktree 与会话，F-206）。
-   *   因此 failed 分支也不需要 launched/paneKey：派发前就失败（launch_failed / 驳回）的任务
-   *   从来没有终端记录，按旧路径会被「时间线没有可用的终端记录」误拒。
+   * - answer：paused 与 failed 走**同一条通道**（G6.2/PRD §6.2），一律不碰终端。答复随入队迁移
+   *   落进 transition 的 detail.text，由调度器在续跑派发时作为新 prompt 交给 runner（复用同一
+   *   worktree 与会话，F-206）。paused 旧口径「sendText 进老终端 + paused→queued」必须收敛掉：
+   *   调度器 resume 时还会再投一次 detail.text，同一段话进两次等于让 agent 重做一遍；而老终端
+   *   可能已被回收（timeout_auto_resume 那条路就是先 close 再入队），sendText 只会静默丢失。
+   *   reason 保持在调度器认得的词表里：paused→'answered'、failed→'resumed_by_user'
+   *   （两者都在 RESUME_QUEUE_REASONS 内，跨模块契约，别改）。
+   *   failed 分支的入队 detail 形状逐字不变（{from, text}）；派发前就失败（launch_failed / 驳回）
+   *   的任务从来没有终端记录，按老 inject 路径会被误拒。
    * @param {import('../../shared/fleet-store-contract.mjs').TaskRow} task
    * @param {{ text?: unknown }} payload
    * @param {'inject'|'answer'} name
@@ -1881,22 +1889,23 @@ export function createTaskActions({
         `fleet.action answer: 任务 ${task.id} 当前状态 ${task.status}，只有已暂停（paused）或失败（failed）可以带答复续跑`
       )
     }
-    if (name === 'answer' && task.status === 'failed') {
+    if (name === 'answer') {
+      const from = task.status
       await store.transitionTask(task.id, 'queued', {
-        reason: 'resumed_by_user',
+        reason: from === 'failed' ? 'resumed_by_user' : 'answered',
         actor: 'user',
-        detail: { from: 'failed', text }
+        detail: from === 'failed' ? { from, text } : { from, to: 'queued', text }
       })
-      const resumedCount = await bumpResumedForHumanRetry(task.id)
+      const resumedCount = from === 'failed' ? await bumpResumedForHumanRetry(task.id) : null
       await recordSideEffects(
         store,
         task.id,
         name,
-        { text, from: 'failed', to: 'queued' },
+        { text, from, to: 'queued' },
         'task.answered',
         {
           taskId: task.id,
-          from: 'failed',
+          from,
           to: 'queued',
           textLength: text.length,
           ...(resumedCount !== null ? { resumedCount } : {})
@@ -1909,25 +1918,20 @@ export function createTaskActions({
     const paneKey = launched?.payload?.paneKey ?? null
     if (launched === null || typeof paneKey !== 'string' || paneKey === '') {
       throw new Error(
-        `fleet.action ${name}: 任务 ${task.id} 时间线没有可用的终端记录（'launched' 事件的 paneKey，任务还没被派发过或派发未落库），无法${name === 'inject' ? '注入' : '答复'}`
+        `fleet.action ${name}: 任务 ${task.id} 时间线没有可用的终端记录（'launched' 事件的 paneKey，任务还没被派发过或派发未落库），无法注入`
       )
     }
-    if (name === 'inject') {
-      const roundRunId = typeof launched.runId === 'string' ? launched.runId : null
-      const ended = turnEndedSignal(task, await store.listEvents(task.id), roundRunId)
-      if (ended !== null) {
-        throw new Error(
-          `fleet.action inject: 任务 ${task.id} 这一轮已经结束（${ended}），` +
-            `sendText 只会静默丢失（看板显示「已注入」而 agent 从没读到，比报错更坏），已拒绝发送。` +
-            `正解：fleet.action reject（payload.note 写清要补的口径）→ fleet.action answer（payload.text 同一段话）——` +
-            `answer 的 failed 分支不注入终端，文本随 transition 的 detail.text 由调度器在续跑派发时作为新 prompt 交给 runner（复用同一 worktree 与会话，F-206）`
-        )
-      }
+    const roundRunId = typeof launched.runId === 'string' ? launched.runId : null
+    const ended = turnEndedSignal(task, await store.listEvents(task.id), roundRunId)
+    if (ended !== null) {
+      throw new Error(
+        `fleet.action inject: 任务 ${task.id} 这一轮已经结束（${ended}），` +
+          `sendText 只会静默丢失（看板显示「已注入」而 agent 从没读到，比报错更坏），已拒绝发送。` +
+          `正解：fleet.action reject（payload.note 写清要补的口径）→ fleet.action answer（payload.text 同一段话）——` +
+          `answer 不注入终端，文本随 transition 的 detail.text 由调度器在续跑派发时作为新 prompt 交给 runner（复用同一 worktree 与会话，F-206）`
+      )
     }
     await host.terminal.sendText({ terminalId: paneKey, text, enter: true })
-    if (name === 'answer') {
-      await store.transitionTask(task.id, 'queued', { reason: 'answered', actor: 'user' })
-    }
     await recordSideEffects(
       store,
       task.id,
@@ -1935,15 +1939,13 @@ export function createTaskActions({
       {
         text,
         terminalId: paneKey,
-        workspaceId: launched.payload?.runId ?? null,
-        ...(name === 'answer' ? { from: 'paused', to: 'queued' } : {})
+        workspaceId: launched.payload?.runId ?? null
       },
-      name === 'inject' ? 'task.injected' : 'task.answered',
+      'task.injected',
       {
         taskId: task.id,
         terminalId: paneKey,
-        textLength: text.length,
-        ...(name === 'answer' ? { from: 'paused', to: 'queued' } : {})
+        textLength: text.length
       }
     )
     await pushSnapshot()

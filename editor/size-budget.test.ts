@@ -43,7 +43,8 @@ const LINE_BUDGETS: Record<string, number> = {
   'worker/handlers/draft-task.mjs': 650,
   'worker/hooks/fleet-hooks.mjs': 800, // F-742 §2.2 两常量搬出后实测 773，向上取整到 50 仍是 800（持平，不是松绑）
   'worker/hooks/fleet-hooks.test.mjs': 1200,
-  'worker/host/change-summary.test.mjs': 800,
+  // G6.6 的跨轮闸门回归测试（六条）加在这里。评审侧点名登记：实测 897 向上取整到 50 = 900。
+  'worker/host/change-summary.test.mjs': 900,
   // F-739 第 1 轮：deps-shell 这对格子是新建的（recycle.mjs 只剩 15 行余量，link-safe 收尾器全搬进来）。
   // 按落库态实测向上取整到 50，仍严于默认档。
   'worker/host/deps-shell.mjs': 300, // 实测 261（oxfmt 落库态）；F-741 §2.1 开缝后 277，评审侧补那一笔 oxfmt 后实测 276，额度未动
@@ -75,16 +76,22 @@ const LINE_BUDGETS: Record<string, number> = {
   // F-731 轮次判据 + F-733 改 run_id 列归属 + F-736 createTask 未知入参闸（评审侧预授权 2200→2260，
   // 按实测向上取整到 50，不拿上限当指标）；实测 2220 / 3754
   'worker/host/task-actions.mjs': 2250,
-  'worker/host/task-actions.test.mjs': 3760, // F-736 §3 闸用例（评审侧预授权 3650→3760）；实测 3754
+  // F-736 §3 闸用例（评审侧预授权 3650→3760）；G6.1 timeoutSec 矩阵 + G6.2 paused 答复不回退那组
+  // 加在这里，评审侧点名登记：实测 3845 向上取整到 50 = 3850。
+  'worker/host/task-actions.test.mjs': 3850,
   // F-732 第 1 轮：逐包普查（只出数不翻闸）落在这对文件里，两格按 brief §6 的预授值 700 / 1150 收，
   // 实测数字是落库态；下一轮若把箱子搬薄了必须同笔下调，别留着旧额度当纪念碑。
   'worker/host/worktree-deps.mjs': 700, // 实测 700
   'worker/host/worktree-deps.test.mjs': 1150, // 实测 1149
-  'worker/main.mjs': 2900,
+  // G6（PRD §6.1–§6.6）在 main.mjs 落了三项入口修复（配置通道读取、事件归属闸、内存 store 时间戳），
+  // 评审侧点名登记：实测 2999 向上取整到 50 = 3000。不是抬默认档、也不动别的格子。
+  'worker/main.mjs': 3000,
   // F-742 §3 落点：产品模块图无环 + 变异自证那组断言加在这里（此前没进表，吃测试默认档 600）。
   // 按落库实测向上取整到 50（实测 381 行）= 400，登记即变严：600 → 400。
   'worker/observer/entry-module-graph.test.mjs': 400,
-  'worker/observer/main-wiring.test.mjs': 3100,
+  // G6.3 配置通道 / G6.4 事件归属 / G6.5 内存 store 时间戳三组回归加在这里。
+  // 评审侧点名登记：实测 3388 向上取整到 50 = 3400。
+  'worker/observer/main-wiring.test.mjs': 3400,
   'worker/observer/observer.mjs': 1650,
   'worker/observer/observer.test.mjs': 3100,
   'worker/scheduler/fleet-scheduler.mjs': 2100, // F-735 探针格落 audit/迁移 detail（实测 2089，额度未动）

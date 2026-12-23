@@ -65,6 +65,7 @@ export {
 // F-738：拒绝面（reason 文案表、形状 reason 闭集、字段人话名、错误类）的单点在 pr-map-errors.mjs。
 // 这里 import 要抛的那个类，并把四个名字原样再导出——现读的调用方一行引用都不改。
 import { PrMapValidationError } from './pr-map-errors.mjs'
+import { atomicKvMutation } from './pr-map-kv.mjs'
 export {
   FIELD_LABELS,
   PrMapValidationError,
@@ -290,11 +291,17 @@ function isVerbatimDefault(base, entry) {
   )
 }
 
-/** 从 KV 原始值取出干净的映射对象（非对象 / 坏条目 → 丢弃，不抛）；注销标记原样保留为标记。 */
+/**
+ * 从 KV 原始值取出干净的映射对象（非对象 / 坏条目 → 丢弃，不抛）；注销标记原样保留为标记。
+ * §4.4：产物必须是**无原型字典**（`Object.create(null)`）。它是 base 与运行期 map 的唯一生产者，
+ * 之后所有按名查找（`map[key]` / `base[key]`）都只可能命中自有键；普通对象字典会让
+ * `resolve('constructor')` 这类缺省映射命中 `Object.prototype` 成员、拼出一条 upstream/fork/base
+ * 全缺的不完整条目——那是能直接进 git argv 的脏数据，不是可以兜的边角。
+ */
 function sanitizeRuntimeMap(raw) {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return Object.create(null)
   /** @type {Record<string, { upstream: string, fork: string, base: string } | { source: string }>} */
-  const out = {}
+  const out = Object.create(null)
   for (const [key, value] of Object.entries(raw)) {
     if (isTombstone(value)) {
       // 标记也过一遍键规则：键形状不合格（手改的垃圾）整个丢掉，不给它遮蔽默认项的机会。
@@ -316,7 +323,8 @@ function sanitizeRuntimeMap(raw) {
 
 /**
  * 创建映射存储。生产不注入也能跑（kv 走 store 契约扩展）。
- * @param {{ store?: { kvGet?: (key: string) => Promise<unknown>, kvSet?: (key: string, value: unknown) => Promise<void> },
+ * @param {{ store?: { kvGet?: (key: string) => Promise<unknown>, kvSet?: (key: string, value: unknown) => Promise<void>,
+ *   mutateKv?: (key: string, mutator: (raw: unknown) => { write?: unknown, result?: any }) => Promise<any> },
  *   defaults?: Record<string, { upstream: string, fork: string, base: string }>,
  *   kvKey?: string, maxEntries?: number }} [options]
  */
@@ -331,13 +339,26 @@ export function createPrMapStore({
 
   /** 运行期映射；`{}` = 没有覆盖，`kvError` = 想读但读坏了（两者对审核人是两件事）。 */
   const runtime = async () => {
-    if (!canPersist) return { map: {}, kvError: false, persisted: false }
+    if (!canPersist) return { map: Object.create(null), kvError: false, persisted: false }
     try {
       return { map: sanitizeRuntimeMap(await store.kvGet(kvKey)), kvError: false, persisted: true }
     } catch {
-      return { map: {}, kvError: true, persisted: false }
+      return { map: Object.create(null), kvError: true, persisted: false }
     }
   }
+
+  /**
+   * 一次「读整表 → 改 → 写回」的原子更新段（§4.5）。mutateFn 必须同步：它拿到清洗后的当前
+   * 映射，返回 `{ write, result }`——`write === undefined` 表示不落写（幂等路径，一次写都不发），
+   * 抛错（含 PrMapValidationError）表示整段作废。校验闸（形状/未知键/配额）都在段外或段内先于
+   * 任何写完成；`face` 只用于把 store 侧失败折成闭集里的 `kv_unavailable` 时点名请求面。
+   * @template R
+   * @param {(map: Record<string, any>) => { write?: unknown, result: R }} mutateFn
+   * @param {string} face
+   * @returns {Promise<R>}
+   */
+  const mutate = (mutateFn, face) =>
+    atomicKvMutation(store, kvKey, (raw) => mutateFn(sanitizeRuntimeMap(raw)), face)
 
   /**
    * 生效视图（人工可读的导出面）：每条带 `source: 'runtime'|'default'`。
@@ -434,39 +455,37 @@ export function createPrMapStore({
     if (!canPersist) {
       throw new PrMapValidationError('payload', 'kv_unavailable', 0, { face: PR_MAP_SET_REQUEST })
     }
-    const { map, kvError } = await runtime()
-    if (kvError)
-      throw new PrMapValidationError('payload', 'kv_unavailable', 0, { face: PR_MAP_SET_REQUEST })
-    const toDefault = isVerbatimDefault(base, verdict.entry)
-    const next = { ...map }
-    if (toDefault) {
-      delete next[verdict.entry.projectId]
-    } else {
-      next[verdict.entry.projectId] = {
-        upstream: verdict.entry.upstream,
-        fork: verdict.entry.fork,
-        base: verdict.entry.base
+    const { entry: fresh } = verdict
+    return mutate((map) => {
+      const toDefault = isVerbatimDefault(base, fresh)
+      const next = { ...map }
+      if (toDefault) {
+        delete next[fresh.projectId]
+      } else {
+        next[fresh.projectId] = {
+          upstream: fresh.upstream,
+          fork: fresh.fork,
+          base: fresh.base
+        }
       }
-    }
-    const live = countLive(next)
-    if (live > maxEntries) {
-      // 死锁出口必须写在报错里：没有注销面时「写满」= 永久锁死映射面（D59 第 2 条缺陷）。
-      // 可注销条数只给计数，不给任何一条的内容。
-      const reclaimable = live - 1
-      throw new PrMapValidationError('payload', 'too_many_entries', live, {
-        face: PR_MAP_SET_REQUEST,
-        note:
-          `上限只数生效条目（注销标记不占名额）。可先用 ${PR_MAP_DELETE_REQUEST} 注销这 ` +
-          `${reclaimable} 条里的至少 1 条腾出名额——注销只回键名，不回映射内容。`
-      })
-    }
-    await store.kvSet(kvKey, next)
-    const source = toDefault ? 'default' : 'runtime'
-    return {
-      entry: { ...verdict.entry, source },
-      entryCount: live,
-      source
-    }
+      const live = countLive(next)
+      if (live > maxEntries) {
+        // 死锁出口必须写在报错里：没有注销面时「写满」= 永久锁死映射面（D59 第 2 条缺陷）。
+        // 可注销条数只给计数，不给任何一条的内容。
+        const reclaimable = live - 1
+        throw new PrMapValidationError('payload', 'too_many_entries', live, {
+          face: PR_MAP_SET_REQUEST,
+          note:
+            `上限只数生效条目（注销标记不占名额）。可先用 ${PR_MAP_DELETE_REQUEST} 注销这 ` +
+            `${reclaimable} 条里的至少 1 条腾出名额——注销只回键名，不回映射内容。`
+        })
+      }
+      const source = toDefault ? 'default' : 'runtime'
+      return {
+        write: next,
+        result: { entry: { ...fresh, source }, entryCount: live, source }
+      }
+    }, PR_MAP_SET_REQUEST)
   }
 
   /**
@@ -501,42 +520,42 @@ export function createPrMapStore({
         face: PR_MAP_DELETE_REQUEST
       })
     }
-    const { map, kvError } = await runtime()
-    if (kvError) {
-      throw new PrMapValidationError('payload', 'kv_unavailable', 0, {
-        face: PR_MAP_DELETE_REQUEST
-      })
-    }
     const projectId = verdict.projectId
-    const hasRuntime = Object.prototype.hasOwnProperty.call(map, projectId)
-    const shadowsDefault = Object.prototype.hasOwnProperty.call(base, projectId)
-    let next = map
-    let tombstoned = false
-    let changed = false
-    if (hasRuntime && shadowsDefault && isTombstone(map[projectId])) {
-      tombstoned = true // 重复注销：已经是关的，不再写一遍（changed=false 就是幂等线索）。
-    } else if (hasRuntime) {
-      if (shadowsDefault) {
-        next = { ...map, [projectId]: TOMBSTONE_ENTRY } // 运行期那层删掉，但要留标记遮住默认项。
+    // §4.5：判定与写回整段进原子区——读旧快照再写的「注销」会把并发写入的兄弟条目连 tombstone
+    // 一起盖掉/复活，这里必须吃到**段内最新**的映射。
+    return mutate((map) => {
+      const hasRuntime = Object.prototype.hasOwnProperty.call(map, projectId)
+      const shadowsDefault = Object.prototype.hasOwnProperty.call(base, projectId)
+      let next = map
+      let tombstoned = false
+      let changed = false
+      if (hasRuntime && shadowsDefault && isTombstone(map[projectId])) {
+        tombstoned = true // 重复注销：已经是关的，不再写一遍（changed=false 就是幂等线索）。
+      } else if (hasRuntime) {
+        if (shadowsDefault) {
+          next = { ...map, [projectId]: TOMBSTONE_ENTRY } // 运行期那层删掉，但要留标记遮住默认项。
+          tombstoned = true
+        } else {
+          next = { ...map } // 没有第二层要遮蔽 → 物理删，名额也还得干净。
+          delete next[projectId]
+        }
+        changed = true
+      } else if (shadowsDefault) {
+        next = { ...map, [projectId]: TOMBSTONE_ENTRY } // D59 的核心：源码默认项删得掉了。
         tombstoned = true
-      } else {
-        next = { ...map } // 没有第二层要遮蔽 → 物理删，名额也还得干净。
-        delete next[projectId]
+        changed = true
       }
-      changed = true
-    } else if (shadowsDefault) {
-      next = { ...map, [projectId]: TOMBSTONE_ENTRY } // D59 的核心：源码默认项删得掉了。
-      tombstoned = true
-      changed = true
-    }
-    if (changed) await store.kvSet(kvKey, next)
-    return {
-      projectId,
-      tombstoned,
-      changed,
-      entryCount: countLive(next),
-      tombstoneCount: Object.values(next).filter(isTombstone).length
-    }
+      return {
+        write: changed ? next : undefined,
+        result: {
+          projectId,
+          tombstoned,
+          changed,
+          entryCount: countLive(next),
+          tombstoneCount: Object.values(next).filter(isTombstone).length
+        }
+      }
+    }, PR_MAP_DELETE_REQUEST)
   }
 
   return { canPersist, runtime, list, resolve, upsert, remove, defaults: base, kvKey, maxEntries }

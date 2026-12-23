@@ -40,7 +40,10 @@ const LINE_BUDGETS: Record<string, number> = {
   // F-742 §2.1 新建叶子：收尾指令两常量的唯一定义点（断掉 orca-runner → fleet-hooks 那条模块环）。
   // 按落库实测向上取整到 50（实测 24 行），远严于源文件默认档 400——取整依据同 pr-map-keys.mjs 那格。
   'shared/fleet-wrap-up.mjs': 50,
-  'worker/handlers/draft-task.mjs': 650,
+  // PRD v0.1.1 §4.1–4.3：绝对 deadline + 取消信号、唯一提示词文件名、本机 workspace 过滤。
+  // 评审侧点名登记：实测 721 向上取整到 50 = 750；测试实测 827 向上取整到 50 = 850。
+  'worker/handlers/draft-task.mjs': 750,
+  'worker/handlers/draft-task.test.mjs': 850,
   'worker/hooks/fleet-hooks.mjs': 900, // G7（PRD §7）护栏修复后实测 867，评审侧点名向上取整到 50 = 900
   'worker/hooks/fleet-hooks.test.mjs': 1550, // G7 回归用例后实测 1501，评审侧点名向上取整到 50 = 1550
   // G6.6 的跨轮闸门回归测试（六条）加在这里；G6 复核后实测 903，评审侧点名上调 900→950。
@@ -70,8 +73,13 @@ const LINE_BUDGETS: Record<string, number> = {
   // F-740 §2.1 新建叶子：两份入参键清单 + 两个请求面名的唯一定义点（断掉 pr-map ↔ pr-map-errors 那条
   // 模块环）。按落库实测向上取整到 50（实测 27），远严于源文件默认档 400。
   'worker/host/pr-map-keys.mjs': 50,
-  // F-738 §2.1 拒绝面搬出后实测 531（§2.3 的派生注释 +1），额度随之下调 575→550，不留旧额度当纪念碑。
-  'worker/host/pr-map.mjs': 550,
+  // PRD v0.1.1 §4.4–4.5：原型键修复 + 原子 RMW 接线；拆出的 KV 变更助手与两份新测试按落库实测
+  // 向上取整到 50（78→100、108→150、262→300），仍严于默认档。
+  // 评审侧点名登记：pr-map.mjs 实测 562 向上取整到 50 = 600。
+  'worker/host/pr-map-kv.mjs': 100,
+  'worker/host/pr-map-proto.test.mjs': 150,
+  'worker/host/pr-map-rmw.test.mjs': 300,
+  'worker/host/pr-map.mjs': 600,
   'worker/host/pr-map.test.mjs': 650, // F-737 §3 矩阵（6 行压成 4 条用例）实测 650，额度未动
   // F-731 轮次判据 + F-733 改 run_id 列归属 + F-736 createTask 未知入参闸（评审侧预授权 2200→2260，
   // 按实测向上取整到 50，不拿上限当指标）；实测 2220 / 3754

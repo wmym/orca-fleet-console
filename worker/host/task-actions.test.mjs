@@ -188,6 +188,26 @@ describe('fleet.createTask', () => {
     await expect(actions.createTask(null)).rejects.toThrow(/title/)
   })
 
+  it('§6.1 timeoutSec 必须是正整数：0.4/NaN/Infinity 拒绝，1/900 接受', async () => {
+    const { actions, store } = await setup()
+    for (const bad of [0.4, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        actions.createTask({ title: 't', prompt: 'p', projectId: 'alpha', timeoutSec: bad })
+      ).rejects.toThrow(/timeoutSec/)
+    }
+    for (const ok of [1, 900]) {
+      const out = await actions.createTask({
+        title: `t-${ok}`,
+        prompt: 'p',
+        projectId: 'alpha',
+        timeoutSec: ok,
+        idempotencyKey: `k-timeout-${ok}`
+      })
+      expect(out).toEqual({ taskId: expect.any(String) })
+      expect((await store.getTask(out.taskId)).timeoutSec).toBe(ok)
+    }
+  })
+
   /**
    * D58（真机 §44）：agentKind 是底座路由依据（qoder-cli = 无头 B，其余 = TUI A），脏值一旦进库
    * 就退不出来——派发期被宿主拒绝既没有分支也没有工作树，抢救与 resume 都不适用。
@@ -1045,22 +1065,18 @@ describe('fleet.action inject / answer', () => {
     await store.close()
   })
 
-  it('answer（paused）：先校验状态，再 sendText + paused→queued（带答复复用）；其他状态不触碰终端', async () => {
+  it('answer（paused）：不碰终端，走 queued detail.text（带答复复用）；其他状态不触碰终端', async () => {
     const { store, host, actions } = await setup()
     const row = await seedRunningTask(store)
     await store.transitionTask(row.id, 'paused', { actor: 'agent' })
     expect(
       await actions.action({ action: 'answer', taskId: row.id, payload: { text: '按方案 B 继续' } })
     ).toEqual({ ok: true })
-    expect(host.terminal.sendText).toHaveBeenCalledTimes(1)
-    expect(host.terminal.sendText).toHaveBeenCalledWith({
-      terminalId: 'term-1',
-      text: '按方案 B 继续',
-      enter: true
-    })
+    expect(host.terminal.sendText).not.toHaveBeenCalled()
     expect((await store.getTask(row.id)).status).toBe('queued')
     expect(store.__audits().map((entry) => entry.kind)).toContain('task.answered')
-    // paused 分支的迁移 reason 逐字不变（调度器按 reason ∈ {answered, resumed_by_user} 判续跑）
+    // paused 分支的迁移 reason 逐字不变（调度器按 reason ∈ {answered, resumed_by_user} 判续跑）；
+    // G6.2：答复随 detail.text 交付，不再注入旧终端（避免调度器续跑时双投）
     const transitioned = (await store.listEvents(row.id))
       .filter((event) => event.kind === 'transition')
       .at(-1)
@@ -1068,14 +1084,15 @@ describe('fleet.action inject / answer', () => {
       from: 'paused',
       to: 'queued',
       reason: 'answered',
-      actor: 'user'
+      actor: 'user',
+      detail: { from: 'paused', to: 'queued', text: '按方案 B 继续' }
     })
     // running 时 answer：先报错、不发文本
     const other = await seedRunningTask(store)
     await expect(
       actions.action({ action: 'answer', taskId: other.id, payload: { text: 'x' } })
     ).rejects.toThrow(/当前状态 running，只有已暂停（paused）或失败（failed）可以带答复续跑/)
-    expect(host.terminal.sendText).toHaveBeenCalledTimes(1)
+    expect(host.terminal.sendText).not.toHaveBeenCalled()
     await store.close()
   })
 })
@@ -1209,23 +1226,28 @@ describe('F-731 inject 的轮次存活前置判据', () => {
     await store.close()
   })
 
-  it('④ answer 的两条既有路径零变化：paused 仍注入终端，failed 仍走 detail.text 不碰终端', async () => {
+  it('④ answer 的两条路径一致：paused 与 failed 都走 detail.text 不碰终端', async () => {
     const { store, host, actions } = await setup()
     const paused = await seedTurn(store, { status: 'paused', withResult: false })
     expect(
       await actions.action({ action: 'answer', taskId: paused.id, payload: { text: '按 B 走' } })
     ).toEqual({ ok: true })
-    expect(host.terminal.sendText).toHaveBeenCalledWith({
-      terminalId: 'term-1',
-      text: '按 B 走',
-      enter: true
-    })
+    expect(host.terminal.sendText).not.toHaveBeenCalled()
     expect((await store.getTask(paused.id)).status).toBe('queued')
+    const pausedTransition = (await store.listEvents(paused.id))
+      .filter((event) => event.kind === 'transition')
+      .at(-1)
+    expect(pausedTransition.payload).toMatchObject({
+      from: 'paused',
+      to: 'queued',
+      reason: 'answered',
+      detail: { from: 'paused', to: 'queued', text: '按 B 走' }
+    })
     const failed = await seedTurn(store, { status: 'failed', withResult: true })
     expect(
       await actions.action({ action: 'answer', taskId: failed.id, payload: { text: '补这段' } })
     ).toEqual({ ok: true })
-    expect(host.terminal.sendText).toHaveBeenCalledTimes(1)
+    expect(host.terminal.sendText).not.toHaveBeenCalled()
     const transitioned = (await store.listEvents(failed.id))
       .filter((event) => event.kind === 'transition')
       .at(-1)
@@ -1394,19 +1416,15 @@ describe('fleet.action resume / answer 的 failed 续跑（F-404 × F-206）', (
     await store.close()
   })
 
-  it('paused 两条入口的真库形状逐字不变：answer 仍是 reason answered（无 detail），resume 带 detail.from', async () => {
+  it('paused 两条入口：answer 走 reason answered + detail.text（不碰终端），resume 带 detail.from', async () => {
     const { store, host, actions } = await sqliteSetup()
     const answered = await seedRunningTask(store)
     await store.transitionTask(answered.id, 'paused', { actor: 'scheduler', reason: 'timeout' })
     expect(
       await actions.action({ action: 'answer', taskId: answered.id, payload: { text: '继续' } })
     ).toEqual({ ok: true })
-    // paused 的进程还活着 → 文本照旧注入旧终端，reason 也照旧是 'answered'（调度器据此走 resume 但不带新 prompt）
-    expect(host.terminal.sendText).toHaveBeenCalledWith({
-      terminalId: 'term-1',
-      text: '继续',
-      enter: true
-    })
+    // G6.2：paused 答复不再注入旧终端，文本随 detail.text 交给调度器续跑投递
+    expect(host.terminal.sendText).not.toHaveBeenCalled()
     expect(
       (await store.listEvents(answered.id)).filter((event) => event.kind === 'transition').at(-1)
         .payload
@@ -1415,7 +1433,7 @@ describe('fleet.action resume / answer 的 failed 续跑（F-404 × F-206）', (
       to: 'queued',
       reason: 'answered',
       actor: 'user',
-      detail: null
+      detail: { from: 'paused', to: 'queued', text: '继续' }
     })
     const resumed = await seedRunningTask(store)
     await store.transitionTask(resumed.id, 'paused', { actor: 'agent' })

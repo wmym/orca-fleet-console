@@ -25,6 +25,7 @@
  * 一句带 PAT 的话粘进输入框，而 `raw` 会走到面板。
  */
 
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { REQUESTS } from '../../shared/fleet-protocol.mjs'
 import { assertParamKeys } from '../../shared/param-keys.mjs'
@@ -398,18 +399,28 @@ export function normalizeDraftPlan(items, context = {}) {
 
 /**
  * 墙钟闸：到点返回哨兵而不是抛错（本面的失败是**返回值**，面板据此降级）。
+ * §4.1：可选 `onTimeout` 在哨兵落地前先跑——handler 用它置位取消信号，让还挂在
+ * 宿主终端上的会话通道当轮就收手，而不是等下一次 poll。
  * 定时器 unref，绝不因为一次没回的理解而拖住进程退出。
  * @param {Promise<unknown>} promise
  * @param {number} ms
+ * @param {(() => void)|null} [onTimeout]
  */
-export async function withHardTimeout(promise, ms) {
+export async function withHardTimeout(promise, ms, onTimeout = null) {
   let timer = null
   const sentinel = { draftTimedOut: true }
   try {
     return await Promise.race([
       promise,
       new Promise((resolve) => {
-        timer = setTimeout(() => resolve(sentinel), ms)
+        timer = setTimeout(() => {
+          try {
+            onTimeout?.()
+          } catch {
+            // 取消动作失败不能把降级路径也弄坏：哨兵照常落地。
+          }
+          resolve(sentinel)
+        }, ms)
         timer.unref?.()
       })
     ])
@@ -418,10 +429,14 @@ export async function withHardTimeout(promise, ms) {
   }
 }
 
+/** §4.1 取消竞态的哨兵：按引用比较，只有 raced() 会产出它。 */
+const DRAFT_ABORTED = Object.freeze({ draftAborted: true })
+
 /**
  * 建 `fleet.draftTask` 的请求处理器。
  * @param {{
- *   runDraftSession: (input: { prompt: string, naturalLanguage: string, maxTurns: number, timeoutSec: number })
+ *   runDraftSession: (input: { prompt: string, naturalLanguage: string, maxTurns: number, timeoutSec: number,
+ *     deadline: number, signal: AbortSignal })
  *     => Promise<{ ok: boolean, text?: string, reason?: string, message?: string }>,
  *   projectsProvider?: () => Promise<Array<{ id?: string, name?: string|null }>>,
  *   agentKinds?: readonly string[],
@@ -467,18 +482,33 @@ export function createDraftTaskHandler(deps) {
         `fleet.draftTask: naturalLanguage 必须是非空字符串（长度上限 ${DRAFT_NATURAL_LANGUAGE_MAX}，超限截断）`
       )
     }
+    // §4.1 单份绝对 deadline：从请求进门起算，setup（读项目清单）与会话共吃同一份预算；
+    // 到点先置位取消信号，还挂在宿主终端上的会话通道当场收手，面板不再多等。
     const startedAt = now()
+    const deadline = startedAt + timeoutMs
+    const controller = new AbortController()
     let projects = []
-    try {
-      projects = await projectsProvider()
-    } catch {
-      // 读不到项目清单不是失败：草案里 projectId 留空，用户在表单里自己选。
-    }
-    const prompt = buildDraftPrompt(naturalLanguage, { projects, agentKinds })
-
     const outcome = await withHardTimeout(
-      runDraftSession({ prompt, naturalLanguage, maxTurns, timeoutSec }),
-      timeoutMs
+      (async () => {
+        try {
+          projects = await projectsProvider()
+        } catch {
+          // 读不到项目清单不是失败：草案里 projectId 留空，用户在表单里自己选。
+        }
+        // 墙钟在 setup 期间就烧完了：迟到的会话干脆不起（它只会立刻被信号顶回）。
+        if (controller.signal.aborted) return { ok: false, reason: 'timeout' }
+        const prompt = buildDraftPrompt(naturalLanguage, { projects, agentKinds })
+        return runDraftSession({
+          prompt,
+          naturalLanguage,
+          maxTurns,
+          timeoutSec,
+          deadline,
+          signal: controller.signal
+        })
+      })(),
+      Math.max(0, deadline - startedAt),
+      () => controller.abort()
     )
     const elapsedMs = Math.max(0, Math.round(now() - startedAt))
     const base = { naturalLanguageLength: naturalLanguage.length, elapsedMs, maxTurns, timeoutSec }
@@ -539,7 +569,8 @@ function defaultSleep(ms) {
  *   writePrompt?: (filePath: string, text: string) => Promise<void>,
  *   removePrompt?: (filePath: string) => Promise<unknown>
  * }} deps
- * @returns {(input: { prompt: string, maxTurns: number, timeoutSec: number }) => Promise<{ ok: boolean, text?: string, reason?: string, message?: string }>}
+ * @returns {(input: { prompt: string, maxTurns: number, timeoutSec: number,
+ *   deadline?: number, signal?: AbortSignal }) => Promise<{ ok: boolean, text?: string, reason?: string, message?: string }>}
  */
 export function createHeadlessDraftSession(deps) {
   const host = deps?.host
@@ -561,7 +592,12 @@ export function createHeadlessDraftSession(deps) {
     deps.writePrompt ?? ((filePath, text) => writeDispatchPromptFile(filePath, text))
   const removePrompt = deps.removePrompt ?? ((filePath) => removeDispatchPromptFile(filePath))
 
-  /** 挑一条既有 workspace 当理解会话的落点（优先用户项目的树，读不到就退回第一条）。 */
+  /**
+   * 挑一条**本机** workspace 当理解会话的落点（优先用户项目的树，读不到就退回第一条本机行）。
+   * §4.3：判定与 `orca-runner` 的 local-host 规则同口径——hostId 缺省/空串/'local' 算本机，
+   * `ssh:…` / `runtime:…` 一律跳过。提示词文件写在本机 tmpdir，远端宿主终端里根本读不到
+   * 这个路径，选中远端比不选更错；没有本机候选就交 no_workspace，绝不 terminal.create。
+   */
   const pickWorkspaceId = async () => {
     let rows = []
     try {
@@ -569,7 +605,11 @@ export function createHeadlessDraftSession(deps) {
     } catch {
       return null
     }
-    const list = Array.isArray(rows) ? rows : []
+    const isLocalHost = (row) => {
+      const hostId = row?.hostId
+      return !(typeof hostId === 'string' && hostId !== '' && hostId !== 'local')
+    }
+    const list = (Array.isArray(rows) ? rows : []).filter(isLocalHost)
     if (list.length === 0) return null
     let preferred = new Set()
     try {
@@ -586,14 +626,38 @@ export function createHeadlessDraftSession(deps) {
     return id === '' ? null : id
   }
 
-  return async ({ prompt, maxTurns, timeoutSec }) => {
-    const promptFile = fleetDispatchPromptPath(DRAFT_PROMPT_FILE_TAG, tmpRoot)
+  return async ({ prompt, maxTurns, timeoutSec, deadline: absoluteDeadline, signal }) => {
+    // §4.1：deadline 优先取 handler 从请求起点算好的绝对时刻；老调用不传时仍按 now()+timeoutSec 兜底。
+    const hardDeadline = Number.isFinite(absoluteDeadline)
+      ? absoluteDeadline
+      : now() + timeoutSec * 1000
+    const abortWake =
+      signal && typeof signal.addEventListener === 'function'
+        ? new Promise((resolve) => {
+            if (signal.aborted) resolve(DRAFT_ABORTED)
+            else signal.addEventListener('abort', () => resolve(DRAFT_ABORTED), { once: true })
+          })
+        : null
+    // 每一次宿主等待都和取消信号赛跑：到点不押后到「下一次 poll 回来」。
+    const raced = (promise) =>
+      abortWake === null ? Promise.resolve(promise) : Promise.race([promise, abortWake])
+    // §4.2：每次调用一份唯一的提示词文件（uuid 尾巴过 fleetDispatchPromptPath 的字符闸，
+    // 形态仍是 [A-Za-z0-9._-]）——并发调用各写各的、各删各的，互不覆盖也互不误删。
+    const promptFile = fleetDispatchPromptPath(`${DRAFT_PROMPT_FILE_TAG}-${randomUUID()}`, tmpRoot)
     let terminalId = null
-    let wrote = false
+    const closeTerminal = (id) => {
+      try {
+        void Promise.resolve(host.terminal.close?.({ terminalId: id })).catch(() => {})
+      } catch {
+        // 宿主不认这条终端（已自己退出）——没有比「已经没了」更彻底的关闭。
+      }
+    }
     try {
-      await writePrompt(promptFile, prompt)
-      wrote = true
-      const workspaceId = await pickWorkspaceId()
+      if ((await raced(writePrompt(promptFile, prompt))) === DRAFT_ABORTED) {
+        return { ok: false, reason: 'timeout' }
+      }
+      const workspaceId = await raced(pickWorkspaceId())
+      if (workspaceId === DRAFT_ABORTED) return { ok: false, reason: 'timeout' }
       if (workspaceId === null) return { ok: false, reason: 'no_workspace' }
       // 命令行完全交给既有组装器：旗标白名单、模型形态约束、按方言引用路径与指针文本都在它里面。
       const command = buildHeadlessCommand({
@@ -603,20 +667,32 @@ export function createHeadlessDraftSession(deps) {
         model: deps.model,
         permissionMode: DRAFT_PERMISSION_MODE
       })
-      const created = await host.terminal.create({
+      const createCall = host.terminal.create({
         workspaceId,
         title: DRAFT_TERMINAL_TITLE,
         command
       })
+      const created = await raced(createCall)
+      if (created === DRAFT_ABORTED) {
+        // §4.1：abort 落在 create 在途期间——晚到的终端也必须补关，否则用户窗口里
+        // 留一条自己起的 CLI 跑到天荒地老。
+        void Promise.resolve(createCall)
+          .then((late) => {
+            const lateId = oneLine(late?.terminalId)
+            if (lateId !== '') closeTerminal(lateId)
+          })
+          .catch(() => {})
+        return { ok: false, reason: 'timeout' }
+      }
       terminalId = oneLine(created?.terminalId)
       if (terminalId === '') return { ok: false, reason: 'no_terminal' }
 
       const state = { pending: '', pendingLines: 0, seen: new Map() }
       const texts = []
-      const deadline = now() + timeoutSec * 1000
-      while (now() < deadline) {
-        await sleep(readIntervalMs)
-        const read = await host.terminal.read({ terminalId, maxLines: readMaxLines })
+      while (now() < hardDeadline) {
+        if ((await raced(sleep(readIntervalMs))) === DRAFT_ABORTED) break
+        const read = await raced(host.terminal.read({ terminalId, maxLines: readMaxLines }))
+        if (read === DRAFT_ABORTED) break
         const events = parseHeadlessTerminalLines(read?.lines ?? [], state)
         let sawResult = false
         for (const event of events) {
@@ -632,16 +708,11 @@ export function createHeadlessDraftSession(deps) {
       return { ok: false, reason: 'host_failed', message: redactSecretShapes(message) }
     } finally {
       // 收尾两条都必须试：终端不关 = 用户窗口里留一条挂着 60s 的 CLI；文件不删 = 提示词正文（含用户
-      // 可能粘进去的凭据）躺在临时目录里。两者的失败都不改变返回形状。
+      // 可能粘进去的凭据）躺在临时目录里。§4.1：两条都只**发**指令不 await——宿主终端卡死时，
+      // 收口不许被控制面拖住；清理失败与返回形状无关。删的永远是本次调用自己的唯一路径（§4.2）。
+      if (terminalId !== null) closeTerminal(terminalId)
       try {
-        if (terminalId !== null && typeof host.terminal.close === 'function') {
-          await host.terminal.close({ terminalId })
-        }
-      } catch {
-        // 宿主不认这条终端（已自己退出）——没有比「已经没了」更彻底的关闭。
-      }
-      try {
-        if (wrote) await removePrompt(promptFile)
+        void Promise.resolve(removePrompt(promptFile)).catch(() => {})
       } catch {
         // 删不掉就留给临时目录回收，绝不影响降级路径。
       }

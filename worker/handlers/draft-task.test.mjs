@@ -534,8 +534,9 @@ describe('默认理解会话通道（宿主终端 + 既有无头组装器）', (
     expect(params.command).toContain('--attachment')
     expect(params.command).toContain('-m Efficient')
     expect(params.command).not.toContain('把导航栏修了')
-    // 提示词文件落在 fleet-dispatch 目录，收口后必删（正文里可能有用户粘的凭据，不能留在盘上）。
-    expect(written[0].filePath).toContain('/fleet-dispatch/fleet-draft.prompt.txt')
+    // 提示词文件落在 fleet-dispatch 目录、每次调用一个唯一文件名（§4.2：并发互不覆盖），
+    // 收口后必删（正文里可能有用户粘的凭据，不能留在盘上）。
+    expect(written[0].filePath).toMatch(/\/fleet-dispatch\/fleet-draft-[A-Za-z0-9_-]+\.prompt\.txt$/)
     expect(written[0].text).toContain('把导航栏修了')
     expect(removed).toEqual([written[0].filePath])
     expect(host.terminal.close).toHaveBeenCalledWith({ terminalId: 'term-1' })
@@ -570,5 +571,257 @@ describe('默认理解会话通道（宿主终端 + 既有无头组装器）', (
 
   it('宿主缺 terminal 面时构造就抛（main.mjs 据此记审计并让面板降级），不留半截通道', () => {
     expect(() => createHeadlessDraftSession({ host: { workspace: {} } })).toThrow(/terminal/)
+  })
+})
+
+/** 微任务冲刷：让会话走到挂住的那一步再操作信号。 */
+async function flush() {
+  for (let i = 0; i < 60; i += 1) await Promise.resolve()
+}
+
+/** 一条能正常收口的假 host（读回 assistant+result；workspace 行由用例给）。 */
+function okHost(workspaces) {
+  const lines = [
+    `{"type":"assistant","message":{"content":[{"type":"text","text":${JSON.stringify(
+      draftBlock({ title: '甲', prompt: '乙' })
+    )}}]}}`,
+    '{"type":"result","is_error":false,"num_turns":1,"session_id":"s-9"}'
+  ]
+  return {
+    workspace: { list: vi.fn(async () => ({ workspaces })) },
+    terminal: {
+      create: vi.fn(async () => ({ terminalId: 'term-1' })),
+      read: vi.fn(async () => ({ lines, truncated: false })),
+      close: vi.fn(async () => ({ closed: true }))
+    }
+  }
+}
+
+/** 会话公共假件：不落真盘、不真等、时钟固定。返回 run 与文件通道流水账。 */
+function draftSessionOn(host, extra = {}) {
+  const written = []
+  const removed = []
+  const run = createHeadlessDraftSession({
+    host,
+    model: 'Efficient',
+    tmpRoot: 'C:/fake-tmp',
+    readIntervalMs: 0,
+    sleep: async () => {},
+    now: () => 0,
+    projectsProvider: async () => [{ id: 'p-orca', name: 'orca' }],
+    writePrompt: async (filePath) => {
+      written.push(filePath)
+    },
+    removePrompt: async (filePath) => {
+      removed.push(filePath)
+    },
+    ...extra
+  })
+  return { run, written, removed }
+}
+
+describe('§4.1 超时护栏：绝对 deadline 覆盖 setup，取消信号即时收口', () => {
+  it('handler 从请求起点算一份绝对 deadline，连同未触发的取消信号传进会话', async () => {
+    let captured = null
+    const handler = createDraftTaskHandler({
+      now: () => 1_000,
+      runDraftSession: vi.fn(async (input) => {
+        captured = input
+        return { ok: true, text: draftBlock({ title: '甲', prompt: '乙' }) }
+      }),
+      projectsProvider: async () => [{ id: 'p-orca', name: 'orca' }]
+    })
+    await expect(handler({ naturalLanguage: '把导航栏修了' })).resolves.toHaveProperty('drafts')
+    // 会话内所有护栏（轮询循环、终端等待）掐的必须是同一块表：起点 + 整段预算的绝对时刻。
+    expect(captured.deadline).toBe(1_000 + DRAFT_TIMEOUT_SEC * 1000)
+    expect(captured.signal).toBeInstanceOf(AbortSignal)
+    expect(captured.signal.aborted).toBe(false)
+  })
+
+  it('慢 setup 吃掉的是同一份预算：到点直接 timeout，会话根本不起、墙钟有界', async () => {
+    vi.useFakeTimers()
+    const audits = []
+    const runDraftSession = sessionReturning({
+      ok: true,
+      text: draftBlock({ title: '甲', prompt: '乙' })
+    })
+    const handler = createDraftTaskHandler({
+      runDraftSession,
+      projectsProvider: () => new Promise(() => {}),
+      onAudit: async (kind, detail) => {
+        audits.push({ kind, detail })
+      }
+    })
+    const startedAt = Date.now()
+    const pending = handler({ naturalLanguage: '把树视图的连线画出来' })
+    await vi.advanceTimersByTimeAsync(DRAFT_TIMEOUT_SEC * 1000)
+    await expect(pending).resolves.toEqual({ error: 'timeout' })
+    // 总耗时被掐在预算内：项目清单读不出来时，面板最多等 60s。
+    expect(Date.now() - startedAt).toBeLessThanOrEqual(DRAFT_TIMEOUT_SEC * 1000)
+    expect(runDraftSession).not.toHaveBeenCalled()
+    expect(audits[0]).toMatchObject({
+      kind: 'draft.failed',
+      detail: expect.objectContaining({ error: 'timeout' })
+    })
+  })
+
+  it('会话挂住不回时 handler 到点置位信号——会话已不再被等待', async () => {
+    vi.useFakeTimers()
+    let captured = null
+    const handler = createDraftTaskHandler({
+      runDraftSession: (input) => {
+        captured = input
+        return new Promise(() => {})
+      },
+      projectsProvider: async () => []
+    })
+    const pending = handler({ naturalLanguage: 'x' })
+    await vi.advanceTimersByTimeAsync(DRAFT_TIMEOUT_SEC * 1000)
+    await expect(pending).resolves.toEqual({ error: 'timeout' })
+    expect(captured.signal.aborted).toBe(true)
+  })
+
+  it('终端读挂住：abort 后立刻报 timeout 并关终端删文件，不等这一次 read 返回', async () => {
+    const controller = new AbortController()
+    const host = okHost([{ id: 'w-1', projectId: 'p-orca' }])
+    // read 永不 resolve（真机里就是终端读不到收口行）。
+    host.terminal.read = () => new Promise(() => {})
+    const { run, removed } = draftSessionOn(host)
+    const pending = run({
+      prompt: 'p',
+      maxTurns: 5,
+      timeoutSec: 60,
+      deadline: 60_000,
+      signal: controller.signal
+    })
+    await flush()
+    controller.abort()
+    await expect(pending).resolves.toEqual({ ok: false, reason: 'timeout' })
+    expect(host.terminal.close).toHaveBeenCalledTimes(1)
+    expect(removed).toHaveLength(1)
+  })
+
+  it('abort 落在 terminal.create 悬空期间：晚到的终端也必须补关，不留半截会话', async () => {
+    const controller = new AbortController()
+    let resolveCreate
+    const host = okHost([{ id: 'w-1', projectId: 'p-orca' }])
+    host.terminal.create = () => new Promise((resolve) => { resolveCreate = resolve })
+    const { run } = draftSessionOn(host)
+    const pending = run({
+      prompt: 'p',
+      maxTurns: 5,
+      timeoutSec: 60,
+      deadline: 60_000,
+      signal: controller.signal
+    })
+    await flush()
+    controller.abort()
+    await expect(pending).resolves.toEqual({ ok: false, reason: 'timeout' })
+    // 收手之后 create 才成功：这条 CLI 已经在宿主 shell 里起来了，必须被补关。
+    resolveCreate({ terminalId: 'term-late' })
+    await flush()
+    expect(host.terminal.close).toHaveBeenCalledWith({ terminalId: 'term-late' })
+  })
+
+  it('组合链路：轮询间隔远超预算时到点两面一起收手，不再多等一次 poll', async () => {
+    vi.useFakeTimers()
+    const host = okHost([{ id: 'w-1', projectId: 'p-orca' }])
+    // 不设假 sleep：会话走生产节拍（sleep 用真定时器，被假时钟接管），间隔比预算大得多。
+    const runDraftSession = createHeadlessDraftSession({
+      host,
+      model: 'Efficient',
+      tmpRoot: 'C:/fake-tmp',
+      readIntervalMs: 100_000,
+      writePrompt: async () => {},
+      removePrompt: async () => {}
+    })
+    const handler = createDraftTaskHandler({ runDraftSession, projectsProvider: async () => [] })
+    const pending = handler({ naturalLanguage: '把导航栏修了' })
+    await vi.advanceTimersByTimeAsync(DRAFT_TIMEOUT_SEC * 1000)
+    await expect(pending).resolves.toEqual({ error: 'timeout' })
+    const readsAtTimeout = host.terminal.read.mock.calls.length
+    await vi.advanceTimersByTimeAsync(100_000)
+    // 旧的墙钟只在「下一次 poll 回来后」掐 → 到点后还会多起一次 read、终端迟迟不关。
+    expect(host.terminal.read).toHaveBeenCalledTimes(readsAtTimeout)
+    expect(host.terminal.close).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('§4.2 每次调用一份唯一的提示词文件，收口只清自己的', () => {
+  it('同一份提示词连跑两次：写出两个文件、各自删除各自', async () => {
+    const a = draftSessionOn(okHost([{ id: 'w-1' }]))
+    const b = draftSessionOn(okHost([{ id: 'w-1' }]))
+    await expect(a.run({ prompt: '同样的正文', maxTurns: 5, timeoutSec: 60 })).resolves.toMatchObject({ ok: true })
+    await expect(b.run({ prompt: '同样的正文', maxTurns: 5, timeoutSec: 60 })).resolves.toMatchObject({ ok: true })
+    expect(a.written).toHaveLength(1)
+    expect(b.written).toHaveLength(1)
+    expect(a.written[0]).not.toBe(b.written[0])
+    expect(a.removed).toEqual(a.written)
+    expect(b.removed).toEqual(b.written)
+  })
+
+  it('交错并发：一路挂在 read 上等 abort、一路正常收口——文件互不覆盖也互不误删', async () => {
+    const controller = new AbortController()
+    const hostA = okHost([{ id: 'w-1' }])
+    hostA.terminal.read = () => new Promise(() => {})
+    const a = draftSessionOn(hostA)
+    const b = draftSessionOn(okHost([{ id: 'w-1' }]))
+    const pa = a.run({
+      prompt: 'A 的正文',
+      maxTurns: 5,
+      timeoutSec: 60,
+      deadline: 60_000,
+      signal: controller.signal
+    })
+    const pb = b.run({ prompt: 'B 的正文', maxTurns: 5, timeoutSec: 60 })
+    await expect(pb).resolves.toMatchObject({ ok: true })
+    // B 已收口删了自己的文件；此时 A 还挂在 read 上。
+    expect(b.removed).toEqual(b.written)
+    expect(a.removed).toEqual([])
+    controller.abort()
+    await expect(pa).resolves.toEqual({ ok: false, reason: 'timeout' })
+    expect(a.written).toHaveLength(1)
+    expect(new Set([...a.written, ...b.written]).size).toBe(2)
+    expect(a.removed).toEqual(a.written)
+  })
+})
+
+describe('§4.3 落点只挑本机 workspace（local-host 规则与 orca-runner 同口径）', () => {
+  it('远端+本地混排：ssh/runtime 行即便命中首选项目也轮不到', async () => {
+    const host = okHost([
+      { id: 'w-ssh', projectId: 'p-orca', hostId: 'ssh:prod' },
+      { id: 'w-ci', projectId: 'p-orca', hostId: 'runtime:ci' },
+      { id: 'w-local', projectId: 'other', hostId: 'local' },
+      { id: 'w-bare', projectId: 'p-orca' }
+    ])
+    const { run } = draftSessionOn(host)
+    await expect(run({ prompt: 'p', maxTurns: 5, timeoutSec: 60 })).resolves.toMatchObject({
+      ok: true
+    })
+    // w-bare 没写 hostId = 本机，且命中首选项目 → 唯一合法落点。
+    expect(host.terminal.create.mock.calls[0][0].workspaceId).toBe('w-bare')
+  })
+
+  it('hostId 缺省 / null / 空串 / local 都算本机：判定形态逐一对齐', async () => {
+    for (const hostId of [undefined, null, '', 'local']) {
+      const host = okHost([{ id: 'w-only', hostId }])
+      const { run } = draftSessionOn(host)
+      await expect(run({ prompt: 'p', maxTurns: 5, timeoutSec: 60 })).resolves.toMatchObject({
+        ok: true
+      })
+      expect(host.terminal.create.mock.calls[0][0].workspaceId).toBe('w-only')
+    }
+  })
+
+  it('清一色远端：no_workspace 收手，terminal.create 一次都不叫，提示词文件照删', async () => {
+    const host = okHost([{ id: 'w-ssh', projectId: 'p-orca', hostId: 'ssh:prod' }])
+    const { run, removed } = draftSessionOn(host)
+    await expect(run({ prompt: 'p', maxTurns: 5, timeoutSec: 60 })).resolves.toEqual({
+      ok: false,
+      reason: 'no_workspace'
+    })
+    expect(host.terminal.create).not.toHaveBeenCalled()
+    expect(host.terminal.read).not.toHaveBeenCalled()
+    expect(removed).toHaveLength(1)
   })
 })

@@ -215,10 +215,11 @@ export function setup(ctx: PanelContext): () => void {
     plugin.on(EVENTS.state as PluginEventName, (payload) => {
       // `asSnapshot` 是按白名单重建对象的，顶层 `truncated` 会被它丢掉，所以判据必须读原始 payload。
       // 带这个标记的帧是 worker 为塞进 256KiB 裁过的**局部视图**（非活动任务先被丢，极端时整列裁空），
-      // 写进 atom 就是侧栏跟着清空——与编辑器板面同一处跳闪。只当重拉信号；ready 照常置，worker 活着。
+      // 写进 atom 就是侧栏跟着清空——与编辑器板面同一处跳闪。只当重拉信号。
+      // G10 §10.7：ready 也不置——裁过的一帧没看过全量，此时 `rows.length === 0` 会被读成
+      // 「队列是空的」（= 没有任务），比多等一帧的连接中文案严重得多。就绪只来自完整快照。
       const frame = payload as { truncated?: unknown } | null
       if (frame && frame.truncated === true) {
-        writeReady(true)
         scheduleRefresh()
         return
       }

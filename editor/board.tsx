@@ -164,6 +164,8 @@ import {
 } from './board-projection.mjs'
 import { mountTreeCanvas, type TreeCanvasHandle } from './board-tree-dom'
 import { buildTokenModal } from './board-token-modal'
+import { createOverlayFocusGuard } from './board-overlay-focus'
+import { buildCleanupSection, type CleanupSectionState } from './board-cleanup-section'
 import { buildDispatchModal, buildNewTaskModal, type TaskForm } from './board-task-modals'
 import { renderInsightBand } from './board-insight-band'
 import { el, withTestId } from './board-tree-dom-layout'
@@ -278,10 +280,7 @@ type DiffViewState =
  * F-405 回收提示在抽屉里的三态：ready 时 message=回收文案（fleet.cleanup 的 {message}），
  * path=worktree 绝对路径（fleet.cleanup 兜底 workspace.list 补出来的，可为 null）。
  */
-type CleanupViewState =
-  | { phase: 'loading' }
-  | { phase: 'error'; message: string }
-  | { phase: 'ready'; message: string; path: string | null }
+type CleanupViewState = CleanupSectionState
 
 /**
  * 剪贴板复制（F-405 回收路径）：navigator.clipboard 缺席（旧 webview / happy-dom）或被拒
@@ -545,6 +544,9 @@ export function mountBoard(
   const styleEl = document.createElement('style')
   styleEl.textContent = BOARD_CSS
   container.appendChild(root)
+  // G10 §10.1：焦点跨重绘的去向（还原到同 testid 的新节点 + 覆盖层开合时搬进/归还）全在这一个
+  // 闭包守卫里，render() 只负责在重绘前后各问一次。
+  const overlayFocus = createOverlayFocusGuard()
 
   const applySnapshot = (next: unknown): void => {
     snapshot = (next ?? null) as FleetSnapshot | null
@@ -553,6 +555,7 @@ export function mountBoard(
     // F-755 §1.3：内容与上一帧一字未变就整帧跳过，连 armedCancel 都不复位——没变化就没有状态可复位。
     if (!guard.shouldRender(snapshot, frame)) return
     armedCancel = null
+    reconcileCleanupHint()
     render()
     // 只在「第一份含数据快照」这一次 render 提交后安排报数；空快照继续等下一份。
     if (snapshotHasData(snapshot)) reportFirstDataFrameOnce()
@@ -600,7 +603,10 @@ export function mountBoard(
       // F-755：失败不清屏——旧快照继续渲染，只把错误条叠在顶部，并按 2s→5s→10s 退避重拉一次。
       frame.failed(error)
       retry.failed()
-      render()
+      // G10 §10.4：失败这一帧也走闸。问的不是「要不要画」（错误条必须立刻上屏，相位刚变必然放行），
+      // 而是让守卫记住屏上现在是「旧快照 + 错误条」：少了这一笔，重拉回来的同一份快照会被判成
+      // 「一字未变」整帧跳过，错误条就永久留在板面上。
+      if (guard.shouldRender(snapshot, frame)) render()
     }
   }
 
@@ -1164,13 +1170,17 @@ export function mountBoard(
    * 校验与 `pending_approval` 门控一张都不绕（设计文档 §3 硬约束 2）。
    */
   const submitSplitPlan = async (): Promise<void> => {
-    const wrong = splitPlan.findIndex(
+    // G10 §10.5：整段只读这一份快照。闭包里的 splitPlan 会在 await 期间被 openSplitModal 换成
+    // 另一份计划（关掉 A、再从派发面拿 B），回头再读闭包就会把 B 的标题当成 A 的后续发出去；
+    // 父子/依赖映射同样取自快照，所以补发的几张连的是本次计划自己建出的真 id。
+    const plan = splitPlan
+    const wrong = plan.findIndex(
       (item) =>
         item.skipped !== true && typeof item.taskId !== 'string' && taskFormError(item) !== null
     )
     if (wrong >= 0) {
       gotoSplitItem(wrong)
-      modalError = taskFormError(splitPlan[wrong])
+      modalError = taskFormError(plan[wrong])
       render()
       return
     }
@@ -1178,14 +1188,14 @@ export function mountBoard(
     creating = true
     render()
     try {
-      for (let i = 0; i < splitPlan.length; i += 1) {
+      for (let i = 0; i < plan.length; i += 1) {
         if (disposed) return
-        const item = splitPlan[i]
+        const item = plan[i]
         if (item.skipped === true || typeof item.taskId === 'string') continue
         const parentTaskId =
-          typeof item.parentIndex === 'number' ? splitPlan[item.parentIndex]?.taskId : undefined
+          typeof item.parentIndex === 'number' ? plan[item.parentIndex]?.taskId : undefined
         const dependsOn = (item.dependsOn ?? [])
-          .map((j) => splitPlan[j]?.taskId)
+          .map((j) => plan[j]?.taskId)
           .filter((id): id is string => typeof id === 'string')
         const res = (await orcaApi.plugin.request(
           REQUESTS.createTask,
@@ -1198,15 +1208,21 @@ export function mountBoard(
         item.taskId = res.taskId
       }
       if (disposed) return
-      modalOpen = false
-      modalError = null
-      modalNote = null
-      splitPlan = []
-      splitIndex = 0
+      // 收口只收本次这一份：A 在途时换成 B，A 完成既不能关掉 B 的确认面，也不能把 B 的计划清空。
+      if (splitPlan === plan) {
+        modalOpen = false
+        modalError = null
+        modalNote = null
+        splitPlan = []
+        splitIndex = 0
+      }
     } catch (error) {
       if (disposed) return
-      const made = splitPlan.filter((item) => typeof item.taskId === 'string').length
-      modalError = `已创建 ${made} 张，剩下的没发：${error instanceof Error ? error.message : String(error)}`
+      const made = plan.filter((item) => typeof item.taskId === 'string').length
+      // 错误条同理挂在计划自己的弹层上；换成了别的计划就没资格往人家的确认面里写 A 的账。
+      if (splitPlan === plan) {
+        modalError = `已创建 ${made} 张，剩下的没发：${error instanceof Error ? error.message : String(error)}`
+      }
     } finally {
       creating = false
       if (!disposed) render()
@@ -1344,6 +1360,13 @@ export function mountBoard(
   }
 
   /**
+   * G10 §10.2 写侧共享闸：注入与清除写的是同一条凭据键，任一在途都不许再发起另一条（落点顺序没人
+   * 保证）。按钮那条路另有 disabled 呈现，Enter / 将来的新入口都只能从函数本身被拦住——闸在这里，
+   * 不在呈现层。被拦时不动草稿：一次性输入被吞掉就得重新粘贴一整条 token。
+   */
+  const tokenWriteBusy = (): boolean => tokenClearing || tokenSubmitting
+
+  /**
    * 提交 token（fleet.setGithubToken）。凭据纪律就三条，都在这几行里：
    * ① 值离开输入框的**当场**就清 DOM 与 state（先清后发，请求挂着时明文也已经不在面板里了）；
    * ② 只发 { token } 一个字段，绝不把值拼进任何文案/日志/a11y 属性，本函数也不打任何 console；
@@ -1351,7 +1374,7 @@ export function mountBoard(
    *    失败就把 worker 给的闭集拒绝原因原样显示——worker 侧已经 redactSecret 过，不含明文。
    */
   const submitGithubToken = async (input: HTMLInputElement | null): Promise<void> => {
-    if (tokenSubmitting) return
+    if (tokenWriteBusy()) return
     const value = tokenDraft
     tokenDraft = ''
     if (input !== null) input.value = ''
@@ -1395,7 +1418,7 @@ export function mountBoard(
    * 只有「事前确实有、事后没确认没了」才说成未确认，别把前者报成失败。
    */
   const clearGithubToken = async (): Promise<void> => {
-    if (tokenClearing || tokenSubmitting) return
+    if (tokenWriteBusy()) return
     tokenError = null
     tokenReceipt = null
     tokenClearError = null
@@ -1709,42 +1732,7 @@ export function mountBoard(
     // fleet.cleanup 单任务同源（worker/surface/cleanup.mjs）：提示文案 + worktree 绝对
     // 路径（store 行缺 path 时 worker 已用 workspace.list 兜底）+ 复制按钮。
     if (BOARD_RECYCLABLE_STATUSES.has(String(task.status))) {
-      const cleanupSection = el('div')
-      const cleanupLabel = el('div', 'section-label')
-      cleanupLabel.textContent = '回收'
-      cleanupSection.appendChild(cleanupLabel)
-      const cleanupBox = withTestId(el('div'), 'cleanup')
-      const currentCleanup = cleanupView
-      if (currentCleanup === null || currentCleanup.phase === 'loading') {
-        const loading = withTestId(el('div', 'diff-note'), 'cleanup-loading')
-        loading.textContent = '查询回收提示中…'
-        cleanupBox.appendChild(loading)
-      } else if (currentCleanup.phase === 'error') {
-        const error = withTestId(el('div', 'diff-note action-error'), 'cleanup-error')
-        error.setAttribute('role', 'alert')
-        error.textContent = currentCleanup.message
-        cleanupBox.appendChild(error)
-      } else {
-        const hint = withTestId(el('div', 'event'), 'cleanup-hint')
-        hint.textContent = currentCleanup.message
-        cleanupBox.appendChild(hint)
-        if (currentCleanup.path !== null) {
-          const pathRow = el('div', 'event')
-          const pathEl = withTestId(el('code', 'tabular'), 'cleanup-path')
-          pathEl.textContent = currentCleanup.path
-          pathRow.appendChild(pathEl)
-          const copy = withTestId(el('button', 'btn ghost'), 'cleanup-copy')
-          copy.setAttribute('type', 'button')
-          copy.setAttribute('aria-label', '复制 worktree 路径')
-          copy.textContent = '复制路径'
-          const pathSnapshot = currentCleanup.path
-          copy.addEventListener('click', () => void copyToClipboard(pathSnapshot, copy))
-          pathRow.appendChild(copy)
-          cleanupBox.appendChild(pathRow)
-        }
-      }
-      cleanupSection.appendChild(cleanupBox)
-      body.appendChild(cleanupSection)
+      body.appendChild(buildCleanupSection(cleanupView, copyToClipboard))
     }
 
     if (actionError) {
@@ -2191,6 +2179,26 @@ export function mountBoard(
   }
 
   /**
+   * G10 §10.3：回收区该不该出现，判据是「选中任务此刻处于终态」，而这个条件会随快照到来才第一次
+   * 成立（running→done 就发生在推送帧里）。旧口径只在开抽屉那一刻问一次，于是任务在抽屉里跑完，
+   * 回收区要关闭重开才露面。每帧重绘前对账一次：
+   * - 终态且一次都没问过（cleanupView === null 兼作「没发起」，fetchCleanupHint 同步置 loading，
+   *   所以重复快照不会再刷一条请求）→ 补拉；
+   * - 离开终态 → 作废提示，别让上一个任务的回收读数挂到别的面上（下次回到终态重新问过）。
+   * 切换选中由 openDrawer 复位 cleanupView，加上 fetchCleanupHint 落点的 selectedId 校验兜住。
+   */
+  const reconcileCleanupHint = (): void => {
+    if (selectedId === null) return
+    const tasks = Array.isArray(snapshot?.tasks) ? snapshot.tasks : []
+    const selected = tasks.find((task) => task?.id === selectedId) ?? null
+    if (selected === null || !BOARD_RECYCLABLE_STATUSES.has(String(selected.status))) {
+      cleanupView = null
+      return
+    }
+    if (cleanupView === null) void fetchCleanupHint(selectedId)
+  }
+
+  /**
    * 拉回收提示（F-405）：走 fleet.command 的 fleet.cleanup 单任务路径（worker 侧同源复用
    * worker/surface/cleanup.mjs：store 行缺 worktreePath 时用 workspace.list 兜底补绝对路径）。
    * 仅终态任务调用；失败落回收区行内提示——回收是伴生信息，绝不能崩掉抽屉。
@@ -2281,13 +2289,23 @@ export function mountBoard(
       cardError = null
     }
     render()
+    // G10 §10.6：先记下这次交出去的是哪份草稿。回来清空只能清这一份——请求在途时用户大概率
+    // 在同一个框里改口，或切去别的任务写了新的，无条件清会把新输入一起抹掉。
+    const submitted = payload?.text ?? null
     try {
       // 契约见 shared/fleet-protocol.mjs：{ action, taskId, payload? }。
       const input = payload ? { action, taskId, payload } : { action, taskId }
       await orcaApi.plugin.request(REQUESTS.action, input)
       if (disposed) return
-      // 注入/答复文本已送达：清空输入（「续跑」不会再误带旧答复）。
-      if (action === 'inject' || action === 'answer') injectText = ''
+      // 注入/答复文本已送达：草稿还是发出去那句才清（「续跑」不会再误带旧答复）；改口了就留新的。
+      if (
+        (action === 'inject' || action === 'answer') &&
+        submitted !== null &&
+        selectedId === taskId &&
+        injectText.trim() === submitted
+      ) {
+        injectText = ''
+      }
       render()
     } catch (error) {
       if (disposed) return
@@ -2333,15 +2351,7 @@ export function mountBoard(
     const tree = projectTree(snapshot ?? EMPTY_SNAPSHOT, filter)
 
     // 焦点保持：重绘会重建 input，把焦点/光标还给同 testid 节点（搜索框连续打字用）。
-    const active = root.ownerDocument.activeElement
-    const activeId =
-      active instanceof HTMLElement && root.contains(active)
-        ? active.getAttribute('data-testid')
-        : null
-    const caret =
-      active instanceof HTMLInputElement && active.selectionStart !== null
-        ? active.selectionStart
-        : null
+    const focus = overlayFocus.noteActive(root)
 
     const scroll = guard.captureScroll(root)
 
@@ -2436,19 +2446,9 @@ export function mountBoard(
         )
       )
 
-    if (activeId !== null) {
-      const restored = root.querySelector(`[data-testid="${activeId}"]`)
-      if (restored instanceof HTMLElement) {
-        restored.focus()
-        if (caret !== null && restored instanceof HTMLInputElement) {
-          try {
-            restored.setSelectionRange(caret, caret)
-          } catch {
-            // 个别 input 类型不支持选区；忽略。
-          }
-        }
-      }
-    }
+    // 焦点收口：先按 testid 还原，再处理覆盖层开合（刚关的层已不在新树里，归还点这才生效）。
+    overlayFocus.restore(root, focus)
+    overlayFocus.settle(root)
     // F-755 §1.3：滚动还原排在焦点之后（focus() 会把容器带到顶部），两者互不覆盖。
     guard.restoreScroll(root, scroll)
   }

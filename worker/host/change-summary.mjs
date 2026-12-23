@@ -12,6 +12,12 @@
  * 但受三道护栏：每任务最多 CHANGE_SUMMARY_MAX_REVISIONS 条概要、两次采集间隔不小于 refreshTtlMs、
  * 每轮 spawn 预算 limit 口径不变。拿到过提交的概要仍旧写一次即止，绝不每轮打 git。
  *
+ * G6.6（PRD §6.6）：上面三道护栏与 revision 计数一律**按轮**算——先由 launched 的 run_id 列定出
+ * 当前 run，只数本轮的概要。续跑（F-206）后上一轮攒下的读数属于历史证据：拿它当闸门会让新一轮
+ * 永远封在 maxRevisions / settled 里，评审面就停在一份已经不属于当前 diff 的旧读数上。
+ * revision 因此每轮从 1 重新起算，新事件仍按当时的 run 归属盖章；历史一条不动（读侧按时间全量渲染）。
+ * 老库存量没有 run 列时全部归到 null 一组，护栏行为与改动前逐字一致。
+ *
  * 设计约束（与 git-diff.mjs / git-diffstat.mjs 同套）：
  * - `git log --pretty=%s --no-merges <base>..HEAD`：两点不是三点——三点（`base...HEAD`）在 log 语义下
  *   会把 base 侧自己的提交也算进来，那不是本分支的变更。参数数组、不走 shell，cwd = worktree 绝对路径。
@@ -207,6 +213,38 @@ function refreshAnchorMs(event, remembered) {
   return fromEvent ?? fromMemory
 }
 
+/** G6.6：这一轮派发过没有（一条 launched 都没有就别猜基线）。 */
+function hasLaunched(events) {
+  return events.some((event) => event?.kind === 'launched')
+}
+
+/**
+ * 当前 run（轮次归属）：最后一条**带 run_id 列**的 launched（listEvents 旧→新）。
+ * 归属只认 run_id **列**：payload.runId 是 orca 工作区 id（续跑契约），两空间不许互换；
+ * 列缺就一路 null 不兜底——老库存量本来分不出轮次，按一组算，行为与 G6.6 之前一致。
+ * @param {Array<{ kind: string, runId?: string|null }>} events
+ * @returns {string|null}
+ */
+function currentRun(events) {
+  let runId = null
+  for (const event of events) {
+    if (event?.kind !== 'launched') continue
+    runId = event.runId ?? runId
+  }
+  return runId
+}
+
+/**
+ * 本轮已归档的概要（旧→新）。跨轮的历史概要只作证据留存，不参与本轮的闸门与计数。
+ * @param {Array<{ kind: string, runId?: string|null }>} events
+ * @param {string|null} runId
+ */
+function runSummaries(events, runId) {
+  return events.filter(
+    (event) => event?.kind === CHANGE_SUMMARY_EVENT_KIND && (event.runId ?? null) === runId
+  )
+}
+
 /**
  * 创建概要归档器（observer.pollNow 每轮调一次）。候选 = CHANGE_SUMMARY_STATUSES（D39 起含 failed）。
  * @param {{ store: { listTasks: (filter?: object) => Promise<object[]>,
@@ -275,8 +313,13 @@ export function createChangeSummaryArchiver(input) {
       } catch {
         events = []
       }
-      const summaries = events.filter((event) => event?.kind === CHANGE_SUMMARY_EVENT_KIND)
-      // listEvents 是旧→新，最后一条才是当前评审面上生效的那份概要。
+      // G6.6（PRD §6.6）：先认「当前 run」，三道闸门与 revision 计数只数**本轮**的概要。
+      // 旧口径把历史所有 change_summary 一视同仁：续跑后（同一任务的第二个 run）上一轮攒下的
+      // 概要会永远封住新一轮（maxRevisions / settled），或让新一轮立刻命中 refreshTtl——
+      // 评审者于是永远看不到当前 diff 的读数。历史概要本身一条不动（读侧按时间全量渲染）。
+      const runId = currentRun(events)
+      const summaries = runSummaries(events, runId)
+      // listEvents 是旧→新，最后一条才是本轮评审面上生效的那份概要。
       const latest = summaries.at(-1) ?? null
       if (latest !== null) {
         if (changeSummaryLooksSettled(latest.payload, row.status)) continue
@@ -285,15 +328,7 @@ export function createChangeSummaryArchiver(input) {
         if (anchor !== null && now() - anchor < refreshTtlMs) continue
       }
       // 没派发过（无 launched 事件）的任务到不了评审态，理论上不存在；真出现就跳过，不猜基线。
-      let runId = null
-      let launched = false
-      for (const event of events) {
-        if (event?.kind !== 'launched') continue
-        launched = true
-        // 归属只认 run_id **列**：payload.runId 是 orca 工作区 id（续跑契约），两空间不许互换，缺列写 null 不兜底。
-        runId = event.runId ?? runId
-      }
-      if (!launched) continue
+      if (!hasLaunched(events)) continue
       const cooled = failedAt.get(row.id)
       const cooldownMs = terminal ? terminalRetryTtlMs : failureTtlMs
       if (cooled !== undefined && now() - cooled < cooldownMs) continue

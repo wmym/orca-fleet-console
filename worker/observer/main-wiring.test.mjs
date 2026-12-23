@@ -11,8 +11,12 @@ import { describe, expect, it, vi } from 'vitest'
 
 import activate, {
   createInMemoryFleetStore,
+  DATA_DIR_STORAGE_KEY,
   deactivate,
+  DISPATCH_FAILURE_WINDOW_STORAGE_KEY,
   HEADLESS_MODEL_REJECTED_AUDIT_KIND,
+  HEADLESS_MODEL_STORAGE_KEY,
+  readWorkerConfig,
   resolveDbPath,
   resolveDispatchFailureWindowMs,
   resolveHeadlessModelDecision,
@@ -773,12 +777,12 @@ describe('D14 resolveAgentEventTaskId：只认最近一条 launched（防旧回�
     ctx.observer.stop()
   })
 
-  it('事件同时带 terminalId 与 workspaceListId：按最新一条 launched 匹配（旧 terminal 不抢先）', async () => {
+  it('G6.4：事件带旧 terminalId + 最新 workspaceListId：终端身份冲突时拒绝 workspace 兜底', async () => {
     const { store, ctx, sub } = await seedRunning([
       { runId: 'run-old', paneKey: 'term-old' },
       { runId: 'run-new', paneKey: 'term-new' }
     ])
-    // 旧回合 terminalId（term-old）落在被忽略的历史里；最新回合 workspaceListId（run-new）命中 → 收口。
+    // 事件终端身份 term-old 与最新 launched 的 term-new 冲突：即便 workspaceListId 相同也不映射。
     await sub.handler({
       terminalId: 'term-old',
       workspaceListId: 'run-new',
@@ -791,6 +795,15 @@ describe('D14 resolveAgentEventTaskId：只认最近一条 launched（防旧回�
       state: 'done',
       receivedAt: T0
     })
+    expect((await store.getTask('T-1')).status).toBe('running')
+    ctx.scheduler.stop()
+    ctx.observer.stop()
+  })
+
+  it('G6.4：最新 launched 无终端身份可比时，workspace 兜底仍可用', async () => {
+    const { store, ctx, sub } = await seedRunning([{ runId: 'run-new' }])
+    await sub.handler({ workspaceListId: 'run-new', state: 'working', receivedAt: T0 })
+    await sub.handler({ workspaceListId: 'run-new', state: 'done', receivedAt: T0 })
     expect((await store.getTask('T-1')).status).toBe('wait_review')
     ctx.scheduler.stop()
     ctx.observer.stop()
@@ -2671,6 +2684,91 @@ describe('resolveDbPath', () => {
     expect(segments(p)).toContain('fleet-console')
     expect(endsWithFile(p)).toBe(true)
   })
+
+  it('G6.3：配置通道的 dataDir 优先于 FLEET_CONSOLE_DATA_DIR', () => {
+    const p = resolveDbPath({ FLEET_CONSOLE_DATA_DIR: '/tmp/env-fleet' }, '/tmp/setting-fleet')
+    expect(endsWithFile(p)).toBe(true)
+    expect(segments(p)).toContain('setting-fleet')
+    expect(segments(p)).not.toContain('env-fleet')
+  })
+})
+
+describe('G6.3 readWorkerConfig / activate 配置通道', () => {
+  it('settings 优先于 storage；非法形状一律当没配；通道抛错继续往下走', async () => {
+    const orca = {
+      settings: {
+        get: vi.fn(async (key) => (key === DATA_DIR_STORAGE_KEY ? 'C:/from-settings' : undefined))
+      },
+      storage: {
+        get: vi.fn(async (key) => {
+          if (key === DATA_DIR_STORAGE_KEY) return 'C:/from-storage'
+          if (key === HEADLESS_MODEL_STORAGE_KEY) return 'Qwen4-Max'
+          if (key === DISPATCH_FAILURE_WINDOW_STORAGE_KEY) return 15_000
+          return undefined
+        })
+      }
+    }
+    expect(await readWorkerConfig(orca)).toEqual({
+      dataDir: 'C:/from-settings',
+      headlessModel: 'Qwen4-Max',
+      dispatchFailureWindowMs: 15_000
+    })
+    expect(orca.storage.get).not.toHaveBeenCalledWith(DATA_DIR_STORAGE_KEY)
+
+    const bad = {
+      settings: {
+        get: vi.fn(async () => {
+          throw new Error('boom')
+        })
+      },
+      storage: {
+        get: vi.fn(async (key) => {
+          if (key === DATA_DIR_STORAGE_KEY) return 42
+          if (key === HEADLESS_MODEL_STORAGE_KEY) return true
+          if (key === DISPATCH_FAILURE_WINDOW_STORAGE_KEY) return { ms: 1 }
+          return undefined
+        })
+      }
+    }
+    expect(await readWorkerConfig(bad)).toEqual({})
+  })
+
+  it('activate 实际采用 storage 的 dbDir / headlessModel / dispatchFailureWindowMs；非法值回落默认', async () => {
+    const fake = fakeOrca()
+    fake.orca.storage.get = vi.fn(async (key) => {
+      if (key === DATA_DIR_STORAGE_KEY) return 'C:/tmp/g63-fleet'
+      if (key === HEADLESS_MODEL_STORAGE_KEY) return 'Qwen4-Max'
+      if (key === DISPATCH_FAILURE_WINDOW_STORAGE_KEY) return 12_345
+      return undefined
+    })
+    const ctx = await activate(fake.orca, {
+      store: fakeStore(),
+      schedulerModuleUrl: new URL('./fixtures/fake-scheduler.mjs', import.meta.url),
+      pollIntervalMs: 3_600_000
+    })
+    expect(ctx.scheduler.deps.config.headlessModel).toBe('Qwen4-Max')
+    expect(ctx.scheduler.deps.config.dispatchFailureWindowMs).toBe(12_345)
+    const started = ctx.store.__audits.find((entry) => entry.kind === WORKER_STARTED_AUDIT_KIND)
+    expect(started.detail.dbPath.split(/[\\/]/)).toContain('g63-fleet')
+    ctx.scheduler.stop()
+    ctx.observer.stop()
+
+    const fake2 = fakeOrca()
+    fake2.orca.storage.get = vi.fn(async (key) => {
+      if (key === HEADLESS_MODEL_STORAGE_KEY) return 'Bad; Remove-Item /'
+      if (key === DISPATCH_FAILURE_WINDOW_STORAGE_KEY) return Number.NaN
+      return undefined
+    })
+    const ctx2 = await activate(fake2.orca, {
+      store: fakeStore(),
+      schedulerModuleUrl: new URL('./fixtures/fake-scheduler.mjs', import.meta.url),
+      pollIntervalMs: 3_600_000
+    })
+    expect(ctx2.scheduler.deps.config.headlessModel).toBe('Efficient')
+    expect(ctx2.scheduler.deps.config.dispatchFailureWindowMs).toBe(60_000)
+    ctx2.scheduler.stop()
+    ctx2.observer.stop()
+  })
 })
 
 describe('resolveDispatchFailureWindowMs', () => {
@@ -2696,6 +2794,18 @@ describe('resolveDispatchFailureWindowMs', () => {
       resolveDispatchFailureWindowMs({ FLEET_CONSOLE_DISPATCH_FAILURE_WINDOW_MS: '15000' }, 0)
     ).toBe(0)
   })
+
+  it('G6.3：settings/storage 通道优先于 env，overrides 优先于通道', () => {
+    expect(
+      resolveDispatchFailureWindowMs(
+        { FLEET_CONSOLE_DISPATCH_FAILURE_WINDOW_MS: '15000' },
+        undefined,
+        30_000
+      )
+    ).toBe(30_000)
+    expect(resolveDispatchFailureWindowMs({}, undefined, 0)).toBe(0)
+    expect(resolveDispatchFailureWindowMs({}, 5_000, 30_000)).toBe(5_000)
+  })
 })
 
 describe('resolveHeadlessModelDecision', () => {
@@ -2712,6 +2822,20 @@ describe('resolveHeadlessModelDecision', () => {
     expect(
       resolveHeadlessModelDecision({ FLEET_CONSOLE_HEADLESS_MODEL: 'DeepSeek-Flash' }, 'Qwen4-Max')
     ).toEqual({ model: 'Qwen4-Max', rejected: null, reason: null })
+  })
+
+  it('G6.3：settings/storage 通道的模型档位优先于 env，overrides 优先于通道；脏值照旧拒绝并交代', () => {
+    expect(
+      resolveHeadlessModelDecision({ FLEET_CONSOLE_HEADLESS_MODEL: 'DeepSeek-Flash' }, undefined, 'Qwen4-Max')
+    ).toEqual({ model: 'Qwen4-Max', rejected: null, reason: null })
+    expect(
+      resolveHeadlessModelDecision({ FLEET_CONSOLE_HEADLESS_MODEL: 'DeepSeek-Flash' }, 'Auto', 'Qwen4-Max')
+    ).toEqual({ model: 'Auto', rejected: null, reason: null })
+    expect(resolveHeadlessModelDecision({}, undefined, 'Bad; Remove-Item /')).toEqual({
+      model: 'Efficient',
+      rejected: 'Bad; Remove-Item /',
+      reason: 'shape'
+    })
   })
 
   // D35：显式空值与未设要分开——前者是「有人配过但配空了」，落到审计里才查得到。
@@ -2952,6 +3076,59 @@ describe('createInMemoryFleetStore（兜底实现契约）', () => {
     await store.updateUsage(task.id, { tokens: null })
     expect(await store.getUsage(task.id)).toEqual({ turns: 3, tokens: 50 })
     await expect(store.updateUsage(task.id, { turns: Number.NaN })).rejects.toThrow(/有限数字/)
+  })
+
+  it('G6.5：内存 store 时间戳对齐 SQLite——queued 清空、running 记新 startedAt、done/failed 记 finishedAt', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+      const store = createInMemoryFleetStore()
+      await store.open()
+      const task = await store.createTask({ title: 'T', prompt: 'p', projectId: 'alpha' })
+      await store.transitionTask(task.id, 'queued', { actor: 'test' })
+      expect((await store.getTask(task.id)).startedAt).toBeNull()
+      expect((await store.getTask(task.id)).finishedAt).toBeNull()
+
+      vi.setSystemTime(new Date('2026-01-01T00:00:10.000Z'))
+      const claimed = await store.claimNextQueued({ projectLimit: 1, globalLimit: 1 })
+      expect(claimed.startedAt).toBe('2026-01-01T00:00:10.000Z')
+      expect(claimed.finishedAt).toBeNull()
+
+      await store.transitionTask(task.id, 'wait_review', { actor: 'test' })
+      expect((await store.getTask(task.id)).finishedAt).toBeNull()
+
+      // 再入队：两个时间戳都清空，重跑时 startedAt 记新时刻而不是沿用首轮。
+      vi.setSystemTime(new Date('2026-01-01T00:01:00.000Z'))
+      await store.transitionTask(task.id, 'queued', { actor: 'test' })
+      const requeued = await store.getTask(task.id)
+      expect(requeued.startedAt).toBeNull()
+      expect(requeued.finishedAt).toBeNull()
+
+      vi.setSystemTime(new Date('2026-01-01T00:02:00.000Z'))
+      const claimed2 = await store.claimNextQueued({ projectLimit: 1, globalLimit: 1 })
+      expect(claimed2.startedAt).toBe('2026-01-01T00:02:00.000Z')
+      await store.transitionTask(task.id, 'failed', { actor: 'test', reason: 'x' })
+      const failed = await store.getTask(task.id)
+      expect(failed.startedAt).toBe('2026-01-01T00:02:00.000Z')
+      expect(failed.finishedAt).toBe('2026-01-01T00:02:00.000Z')
+
+      // done 同样落 finishedAt，且不覆盖本回合 startedAt。
+      const other = await store.createTask({ title: 'T2', prompt: 'p', projectId: 'alpha' })
+      await store.transitionTask(other.id, 'queued', { actor: 'test' })
+      vi.setSystemTime(new Date('2026-01-01T00:03:00.000Z'))
+      const claimed3 = await store.claimNextQueued({ projectLimit: 1, globalLimit: 1 })
+      expect(claimed3.id).toBe(other.id)
+      expect(claimed3.startedAt).toBe('2026-01-01T00:03:00.000Z')
+      vi.setSystemTime(new Date('2026-01-01T00:04:00.000Z'))
+      await store.transitionTask(other.id, 'wait_review', { actor: 'test' })
+      await store.transitionTask(other.id, 'done', { actor: 'test' })
+      const done = await store.getTask(other.id)
+      expect(done.startedAt).toBe('2026-01-01T00:03:00.000Z')
+      expect(done.finishedAt).toBe('2026-01-01T00:04:00.000Z')
+      await store.close()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('claimNextQueued 依赖门控（F-106 对齐 sqlite v3）：上游未 done 跳过、done 后认领、阻塞不顶死后来者', async () => {

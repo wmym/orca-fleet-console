@@ -7,6 +7,42 @@
   "description": "多任务派发作战地图：按项目并发把任务派给本地 agent，跟踪运行、护栏、评审与交付。",
   "repository": "https://github.com/wmym/orca-fleet-console",
   "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Fleet Console 作战地图：Orca 内的项目任务树、血缘连线与舰队状态面板"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-tree-dark.png",
+      "alt": "暗色主题作战地图：指挥台、项目与任务节点由血缘连线连接",
+      "caption": "作战地图 · 暗色主题",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-tree-light.png",
+      "alt": "浅色主题作战地图：项目与任务节点、依赖边与状态图例",
+      "caption": "作战地图 · 浅色主题",
+      "theme": "light"
+    },
+    {
+      "path": "assets/screenshot-app.png",
+      "alt": "Orca 中的 Fleet Console：编辑器作战地图与右侧舰队并行面板",
+      "caption": "Orca 内嵌作战地图与并行面板"
+    },
+    {
+      "path": "assets/screenshot-board-dark.png",
+      "alt": "暗色主题看板：需要你、运行中、待审、排队与完成五栏任务卡",
+      "caption": "五栏看板 · 暗色主题",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-board-light.png",
+      "alt": "浅色主题看板：需要你、运行中、待审、排队与完成五栏任务卡",
+      "caption": "五栏看板 · 浅色主题",
+      "theme": "light"
+    }
+  ],
   "engines": { "orca": ">=1.4.291" },
   "pluginApi": 1,
   "main": "worker/main.mjs",

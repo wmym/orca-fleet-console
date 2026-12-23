@@ -488,15 +488,10 @@ export async function ensureWorktreeDependencyChannel(worktreePath, options = {}
     }
   }
 
-  // 主仓自己没装依赖：没有源可链，这不是本层的失败模式，但结论一样是「没依赖」。
-  try {
-    const src = await fs.stat(target)
-    if (!src.isDirectory()) return verdict('failed', 'source_not_a_directory', { linkPath, target })
-  } catch (err) {
-    return verdict('failed', 'source_missing', { linkPath, target, error: errorMessage(err) })
-  }
-
-  // 挂载点已有东西 ⇒ 不删不覆盖（规矩 1），只探现状。
+  // 挂载点已有东西 ⇒ 不删不覆盖（规矩 1），只探现状。**这一步排在源校验之前**（PRD §3.1）：入口能不能
+  // 用由探针说，跟主仓 `node_modules` 此刻能不能 stat 无关。反序的话，「链接建好之后主仓被挪盘/改名」会
+  // 把一棵真跑得起来套件的树读成 failed/source_missing，而 worktree.deps 审计与就绪结论一旦说谎，
+  // 评审侧就没有任何办法分辨「有依赖」和「探针没跑对」。
   let existing = null
   try {
     existing = await fs.lstat(linkPath)
@@ -517,6 +512,14 @@ export async function ensureWorktreeDependencyChannel(worktreePath, options = {}
         ...(await censusFields(fs, linkPath))
       }
     }
+  }
+
+  // 只有确实要新建链接时才校验源：没有源就链不出东西，源缺失/非目录仍是 failed（口径未变）。
+  try {
+    const src = await fs.stat(target)
+    if (!src.isDirectory()) return verdict('failed', 'source_not_a_directory', { linkPath, target })
+  } catch (err) {
+    return verdict('failed', 'source_missing', { linkPath, target, error: errorMessage(err) })
   }
 
   const linkType = platform === 'win32' ? 'junction' : 'dir'
@@ -616,15 +619,20 @@ const defaultSyncFs = {
  * 钻进去是几千次 readdir，本单不钻。
  *
  * **本函数不抛错**（与 `ensureWorktreeDependencyChannel` 同一条纪律）：目录读不到、权限、单条
- * readlink 失败，一律换成计数与 `samples` 里的一行原因。调用方是回收闸门，它没有资格因为探针而红。
+ * readlink 失败，一律换成计数与 `samples` 里的一行原因；其中**目录枚举失败**另外记入 PRD §3.2 的
+ * 明确不完整状态（`incomplete: true` + `errors` 明细）。「一个目录都没读到」和「读到的那些里没有经过
+ * 工作树的」是两件事——把前者当后者，回收闸门就会拿一份自己没看清的证词去删树。
  * @param {string} mainModulesDir 主仓 node_modules 绝对路径（`topology.mainPath` + `DEP_LINK_REL`）
  * @param {string} worktreeDir 将要被删除的工作树绝对路径
  * @param {{ fs?: { readdirSync: Function, readlinkSync: Function, existsSync: Function },
  *   platform?: string, maxSamples?: number }} [options] fs/platform 只为把用例钉在同一套判据上
  *   （POSIX 的 CI 也要能量到 win32 的大小写口径），生产走真实 node:fs 与 process.platform
- * @returns {{ total: number, viaWorktree: number, dangling: number, samples: string[] }}
+ * @returns {{ total: number, viaWorktree: number, dangling: number, samples: string[],
+ *   incomplete: boolean, errors: string[] }}
  *   `total` 探到的链接条目数，`viaWorktree` 其中经过该工作树的条数，`dangling` 是这些条里当前
- *   已经解析不到的条数（事故现场的形状是 `dangling === viaWorktree`），`samples` 是样本路径 / 原因行
+ *   已经解析不到的条数（事故现场的形状是 `dangling === viaWorktree`），`samples` 是样本路径 / 原因行；
+ *   `incomplete` 为真 = **至少有一个该读的目录没读成**（`errors` 是这些行的明细，同样按上限截断），
+ *   唯一的例外是主仓 `node_modules` 本身 ENOENT——那是「主仓没装依赖」的确证缺席，不是没看清
  */
 export function scanDepsLinksViaWorktree(mainModulesDir, worktreeDir, options = {}) {
   const {
@@ -632,17 +640,25 @@ export function scanDepsLinksViaWorktree(mainModulesDir, worktreeDir, options = 
     platform = process.platform,
     maxSamples = DEP_SCAN_SAMPLE_MAX
   } = options
-  const out = { total: 0, viaWorktree: 0, dangling: 0, samples: [] }
+  const out = { total: 0, viaWorktree: 0, dangling: 0, samples: [], incomplete: false, errors: [] }
   const sample = (line) => {
     if (out.samples.length < maxSamples) out.samples.push(line)
   }
+  /** 一行「没看清」的证词：进 samples 也进 errors，并把整份读数打成不完整。 */
+  const incomplete = (line) => {
+    out.incomplete = true
+    if (out.errors.length < maxSamples) out.errors.push(line)
+    sample(line)
+  }
 
-  const viaPrefix = scanPathKey(`${scanPathKey(worktreeDir, platform)}/${DEP_LINK_REL}`, platform)
+  const worktreeKey = scanPathKey(worktreeDir, platform)
   const modulesKey = scanPathKey(mainModulesDir, platform)
-  if (viaPrefix === `${DEP_LINK_REL}` || viaPrefix === '' || modulesKey === '') {
-    sample('scan_skipped:missing_argument')
+  if (worktreeKey === '' || worktreeKey === '.' || modulesKey === '') {
+    // 参数不全 = 什么都没探。这种 0 条绝不能被闸门读成「干净」。
+    incomplete('scan_skipped:missing_argument')
     return out
   }
+  const viaPrefix = scanPathKey(`${worktreeKey}/${DEP_LINK_REL}`, platform)
 
   /** 单条链接：target 经过工作树就记账，顺手判它现在还可不可解析。 */
   const checkLink = (dir, name) => {
@@ -680,7 +696,11 @@ export function scanDepsLinksViaWorktree(mainModulesDir, worktreeDir, options = 
       entries = fs.readdirSync(dir, { withFileTypes: true })
     } catch (err) {
       const code = String(err?.code ?? 'error').toLowerCase()
-      sample(`${depth === 0 ? 'main_modules' : 'scoped'}_${code}:${dir}`)
+      const line = `${depth === 0 ? 'main_modules' : 'scoped'}_${code}:${dir}`
+      // depth 0 的 ENOENT 是「主仓压根没装依赖」的确证缺席（(c) 格钉的就是这条口径），不是没看清；
+      // 除此之外任何枚举失败（EACCES / ENOTDIR / EPERM…）都得让闸门知道这份证词不完整。
+      if (depth === 0 && code === 'enoent') sample(line)
+      else incomplete(line)
       return
     }
     for (const entry of Array.isArray(entries) ? entries : []) {

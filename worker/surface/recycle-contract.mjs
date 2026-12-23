@@ -25,6 +25,8 @@ export const RECYCLE_SKIP_REASONS = Object.freeze([
   'worktree_unregistered',
   'worktree_dir_absent',
   'not_merged',
+  // PRD §3.3：库里那条分支已并入，而树里 HEAD 不是它的祖先（换过分支 / detach 后另起提交）。
+  'head_not_merged',
   'untracked_files',
   'uncommitted_changes',
   'probe_unavailable'
@@ -34,6 +36,8 @@ export const RECYCLE_SKIP_REASONS = Object.freeze([
  * 处置结局的枚举（干跑候选 = dry_run；范围外的候选 = out_of_scope，apply 才有中间三个）。
  * `deps_via_worktree` 是 F-728 的闸门结局：主仓 `node_modules` 里还有链接经过这棵树，于是
  * **什么都没删**（与 `recycled_dir_pending` 的「元数据已删、目录待清」是两件事，各记各的账）。
+ * `deps_scan_incomplete` 是同一条闸门的另一半（PRD §3.2）：扫描器没读完目录，**数不出来**不等于
+ * 「数出来是 0」，于是同样什么都没删。
  */
 export const RECYCLE_OUTCOMES = Object.freeze([
   'dry_run',
@@ -43,7 +47,8 @@ export const RECYCLE_OUTCOMES = Object.freeze([
   'branch_delete_refused',
   'remove_failed',
   'deferred_by_limit',
-  'deps_via_worktree'
+  'deps_via_worktree',
+  'deps_scan_incomplete'
 ])
 
 /** 目录核查结局（跨平台清理的真实结果，与 outcome 分开看：元数据删了不等于目录删了）。 */
@@ -55,7 +60,9 @@ export const RECYCLE_DIRECTORY_STATES = Object.freeze([
   'unchecked'
 ])
 
-/** F-748：这两个 reason 的 skip 条目 = `git worktree remove` 没跑过、目录自然还在；apply 档回头收尾，干跑档先预报。 */
+/** F-748：这两个 reason 的 skip 条目 = `git worktree remove` 没跑过、目录自然还在；apply 档回头收尾，干跑档先预报。
+ * 但**在册与否不是动手许可**（PRD §3.4）：`repo_unresolved` 的条目连归属都没问出来，许可由
+ * `recycle.mjs` 的 `sweepHold` 单独判（归属确认 + 落在授权范围），这里只描述「目录为什么还在」。 */
 export const PENDING_SHELL_REASONS = new Set(['repo_unresolved', 'worktree_unregistered'])
 
 /** F-753 §2.2 预报：判据与计数都在这格（`dirExists` 由调用方给布尔，本模块不碰 fs）——命中就把条目的 directory 报成 present 并返回 1。 */
@@ -68,6 +75,8 @@ export function forecastShell(item, dirExists) {
 /**
  * `fleet.recycle` 返回体的账目零点（F-753 §2.3 从 recycle.mjs 抽段腾行，键与顺序逐字未改）。
  * `shellsPending` 数的是干跑预报出的待后扫壳条数，与 `dirPending`（元数据已删、目录没删掉）两件事，别并。
+ * `depsScanIncomplete` 是 PRD §3.2 的闸门列（扫描没读完 → 一条写命令都没发），与 `depsViaWorktree`
+ * （读全了、确实有链接经过）各记各的账，别并成「依赖问题」。
  */
 export function emptyRecycleTotals() {
   return {
@@ -82,18 +91,21 @@ export function emptyRecycleTotals() {
     removeFailed: 0,
     deferred: 0,
     depsViaWorktree: 0,
+    depsScanIncomplete: 0,
     shellsPending: 0
   }
 }
 
 /** 审计 kind（干跑只落一条 plan，避免 100 行刷屏；apply 逐条落 apply/skipped；F-728 闸门落
- * deps_via_worktree——它一条写命令都没发，所以不占 apply 行，免得账目读成「删过了」）。 */
+ * deps_via_worktree——它一条写命令都没发，所以不占 apply 行，免得账目读成「删过了」。
+ * depsScanIncomplete 同一条纪律（PRD §3.2）：没删过就不进 apply 行）。 */
 export const RECYCLE_AUDIT_KINDS = Object.freeze({
   plan: 'recycle.plan',
   apply: 'recycle.apply',
   skipped: 'recycle.skipped',
   refused: 'recycle.refused',
-  depsViaWorktree: 'recycle.deps_via_worktree'
+  depsViaWorktree: 'recycle.deps_via_worktree',
+  depsScanIncomplete: 'recycle.deps_scan_incomplete'
 })
 
 /**

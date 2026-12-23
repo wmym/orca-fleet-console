@@ -47,7 +47,7 @@ const LINE_BUDGETS: Record<string, number> = {
   // F-739 第 1 轮：deps-shell 这对格子是新建的（recycle.mjs 只剩 15 行余量，link-safe 收尾器全搬进来）。
   // 按落库态实测向上取整到 50，仍严于默认档。
   'worker/host/deps-shell.mjs': 300, // 实测 261（oxfmt 落库态）；F-741 §2.1 开缝后 277，评审侧补那一笔 oxfmt 后实测 276，额度未动
-  'worker/host/deps-shell.test.mjs': 350, // 实测 344（F-739 §3 矩阵 1–5 + 回收侧集成）
+  'worker/host/deps-shell.test.mjs': 360, // F-739 §3 矩阵 1–5 实测 344；G3 §3.3 给回收侧桩补一条 HEAD 应答，实测 352
   // F-741 新建格：三道「删掉实现照样全绿」的执法点（否决 / 闭集字面成员 / 永不外抛的形状）
   // + residual 产出 + junction 平台前提。落库实测 324 行，向上取整到 50 = 350，严于默认档 600；
   // 取整依据同 deps-shell.test.mjs 那一格（按落库态实测取整，不留旧额度当纪念碑，也不按额度倒推内容）。
@@ -78,8 +78,11 @@ const LINE_BUDGETS: Record<string, number> = {
   'worker/host/task-actions.test.mjs': 3760, // F-736 §3 闸用例（评审侧预授权 3650→3760）；实测 3754
   // F-732 第 1 轮：逐包普查（只出数不翻闸）落在这对文件里，两格按 brief §6 的预授值 700 / 1150 收，
   // 实测数字是落库态；下一轮若把箱子搬薄了必须同笔下调，别留着旧额度当纪念碑。
-  'worker/host/worktree-deps.mjs': 700, // 实测 700
-  'worker/host/worktree-deps.test.mjs': 1150, // 实测 1149
+  // G3 §3.1/§3.2：入口探针提到源校验之前 + 扫描器的 incomplete 证词（`errors` 一列）加在这对文件里。
+  // 两格都是**加法**（没有搬薄的可能：判据与它的证词隔开就没人能保证闸门读的是同一份），
+  // 评审侧在这里点名调额，按落库实测向上取整。
+  'worker/host/worktree-deps.mjs': 720, // G3 后实测 720（原 700）
+  'worker/host/worktree-deps.test.mjs': 1260, // G3 §3.1 两形 + §3.2 四形（实测 1251，原 1150）
   'worker/main.mjs': 2900,
   // F-742 §3 落点：产品模块图无环 + 变异自证那组断言加在这里（此前没进表，吃测试默认档 600）。
   // 按落库实测向上取整到 50（实测 381 行）= 400，登记即变严：600 → 400。
@@ -104,14 +107,15 @@ const LINE_BUDGETS: Record<string, number> = {
   // 一行都没动，拦住删除的那几行仍全部留在 recycle.mjs。
   // F-750 §2.1 新建格：上面那 10 段形状件的唯一定义点（实测 159），额度取 brief §2.5 预授的 ≤190，
   // 仍严于源文件默认档 400。
-  'worker/surface/recycle-contract.mjs': 190,
+  'worker/surface/recycle-contract.mjs': 210, // G3 §3.2/§3.3 的新枚举成员与 totals 列（实测 202，原 190）
   // F-750 §2.4 新建格：deps-shell-contract.test.mjs 搬来的三条 RECYCLE_* 闭集成员用例（实测 40），
   // 额度取 brief §2.5 预授的 ≤65，仍严于测试默认档 600。
   'worker/surface/recycle-contract.test.mjs': 65,
-  'worker/surface/recycle.git.test.mjs': 350, // F-739 真 git 侧的收尾用例（实测 315；本来吃默认档 600，登记即变严）
+  'worker/surface/recycle.git.test.mjs': 350, // F-739 真 git 侧的收尾用例（本来吃默认档 600，登记即变严）；G3 §3.3 两条 detach 实测 347，额度未动
   // F-750 §2.1：10 段形状件搬出 + 换成一条 import 来源行，同笔下调 900→760（实测 759，向上取整到十位）。
-  'worker/surface/recycle.mjs': 750, // F-753 §2.3：totals 装配 + F-748 判据集合抽进 contract，同笔下调 760→750（实测 749，向上取整到十位）
-  'worker/surface/recycle.test.mjs': 1600 // F-734 §4.2 三形用例 +64 行，评审侧预授权 1400→1450；实测 1443；F-752 §2.2 五臂执法点，评审侧预授权 1450→1600；实测 1592
+  // F-753 §2.3：totals 装配 + F-748 判据集合抽进 contract，同笔下调 760→750（实测 749）。
+  'worker/surface/recycle.mjs': 850, // G3 §3.2 扫描不完整闸 + §3.3 HEAD 复检 + §3.4 后扫许可（实测 847，原 750；拦删除的那几行仍全在这格）
+  'worker/surface/recycle.test.mjs': 1780 // G3 三形 HEAD 用例 + 真壳/真 ENOTDIR 执法格（实测 1771，原 1600）
 }
 
 /** 与 `wc -l` 同口径：文件尾那个换行不额外算一行。 */

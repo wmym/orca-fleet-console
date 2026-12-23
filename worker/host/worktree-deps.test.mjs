@@ -240,6 +240,40 @@ describe('ensureWorktreeDependencyChannel（D72 建链 + 验链）', () => {
     expect(got.depChannel.reason).toBe('source_missing')
     expect(norm(got.depChannel.target)).toBe(REPO_NM)
     expect(fs.calls.some((c) => c[0] === 'symlink')).toBe(false)
+    // PRD §3.1 的另一半（目标不存在且源缺失 → 照旧报错）：入口探过之后源仍然说话，
+    // 调用序 stat(工作树) → lstat(挂载点) → stat(源) 就是「先确认没入口、再确认没源」。
+    expect(fs.calls.map((c) => c[0])).toEqual(['stat', 'lstat', 'stat'])
+  })
+
+  it('PRD §3.1：入口已就绪而主仓源已不在（挪盘/改名）⇒ 仍是 preexisting + ready，不是 failed', async () => {
+    // 旧顺序先 stat 主仓 `node_modules`，源不在就一口咬定 failed/source_missing——可这棵树的探针
+    // 明明跑得起来。就绪结论一旦说谎，评审侧就分辨不出「有依赖」和「探针没跑对」，所以判序必须反过来。
+    const fs = fakeFs({
+      dirs: [
+        WT,
+        REPO,
+        WT_NM,
+        `${WT_NM}/${DEP_PROBE_PACKAGE}`,
+        `${WT_NM}/${DEP_PROBE_PACKAGE_FILE}`
+      ]
+    })
+    const got = await ensureWorktreeDependencyChannel(WT, {
+      fs,
+      execFile: gitStub(`${REPO}/.git`).execFile,
+      directGit: OPEN_GATE,
+      platform: 'win32'
+    })
+    expect(got.depsReady).toBe(true)
+    expect(got.depChannel.state).toBe('preexisting')
+    expect(got.depChannel.via).toBe('real-dir')
+    expect(got.depChannel.reason).toBe('left_untouched_probe_visible')
+    // 源照样回显（它是 git 给的地址，不是 stat 出来的结论），只是没人去 stat 它。
+    expect(norm(got.depChannel.target)).toBe(REPO_NM)
+    const calls = fs.calls.map((c) => `${c[0]}:${norm(c[1])}`)
+    expect(calls).toContain(`lstat:${WT_NM}`)
+    expect(calls.some((c) => c === `stat:${REPO_NM}`)).toBe(false)
+    expect(calls).toContain(`stat:${WT_NM}/${DEP_PROBE_PACKAGE_FILE}`)
+    expect(fs.calls.some((c) => c[0] === 'symlink')).toBe(false)
   })
 
   it('工作树本地打不开（远端宿主 / 已回收）⇒ skipped/worktree_unreachable，一次 git 都不打', async () => {
@@ -451,8 +485,9 @@ describe('scanDepsLinksViaWorktree（F-728 数主仓里经过工作树的包链�
   }
 
   /**
-   * @param {{ entries: Array<{ name: string }>, targets: Record<string, string>,
-   *   unreadable?: string[], reachable?: boolean }} script
+   * @param {{ entries: Array<{ name: string, dir?: boolean }>, targets: Record<string, string>,
+   *   unreadable?: string[], readdirThrows?: Array<{ match: string, code: string }>,
+   *   reachable?: boolean }} script
    */
   function scanFs(script) {
     /** @type {Array<string>} */ const used = []
@@ -460,10 +495,18 @@ describe('scanDepsLinksViaWorktree（F-728 数主仓里经过工作树的包链�
       used,
       readdirSync(dir) {
         used.push('readdirSync')
+        const key = norm(dir)
+        for (const fail of script.readdirThrows ?? []) {
+          if (key.endsWith(norm(fail.match))) {
+            throw Object.assign(new Error(`${fail.code}: permission denied, scandir '${dir}'`), {
+              code: fail.code
+            })
+          }
+        }
         return script.entries.map((entry) => ({
           name: entry.name,
-          isSymbolicLink: () => true,
-          isDirectory: () => false
+          isSymbolicLink: () => entry.dir !== true,
+          isDirectory: () => entry.dir === true
         }))
       },
       readlinkSync(p) {
@@ -560,6 +603,65 @@ describe('scanDepsLinksViaWorktree（F-728 数主仓里经过工作树的包链�
       `readlink_failed:${norm(join(MAIN_NM, 'broken'))}`
     )
     expect([...new Set(fs.used)].sort()).toEqual(['existsSync', 'readdirSync', 'readlinkSync'])
+  })
+
+  /**
+   * PRD §3.2 的扫描侧。防的是同一种误读：闸门只看 `viaWorktree > 0`，而「目录读不动」返回的
+   * 恰好也是 0 条——**数不出来**和**数出来是 0**必须能在返回值里分辨出来，否则一次 EACCES
+   * 就能把「主仓里还有一百条链接经过这棵树」读成「干净，删」。
+   */
+  it('PRD §3.2：主仓 node_modules 枚举抛 EACCES ⇒ incomplete + errors 点名，绝不是干净的 0', () => {
+    const fs = scanFs({
+      entries: [{ name: 'pkg' }],
+      targets: {},
+      readdirThrows: [{ match: DEP_LINK_REL, code: 'EACCES' }]
+    })
+    const got = scanDepsLinksViaWorktree(MAIN_NM, WT9, { fs, platform: 'win32' })
+    expect(got.total).toBe(0)
+    expect(got.incomplete).toBe(true)
+    expect(norm(got.errors.join(' '))).toContain(`main_modules_eacces:${norm(MAIN_NM)}`)
+    // 同一行也进 samples：机读的一侧看 errors，人读的一侧看 samples，不该只有一边知道。
+    expect(got.samples).toEqual(got.errors)
+  })
+
+  it('PRD §3.2：`@scope` 那一层读不动 ⇒ 同样 incomplete（递归层的失败没人吞得起）', () => {
+    const fs = scanFs({
+      entries: [{ name: '@scope', dir: true }],
+      targets: {},
+      readdirThrows: [{ match: '@scope', code: 'EPERM' }]
+    })
+    const got = scanDepsLinksViaWorktree(MAIN_NM, WT9, { fs, platform: 'win32' })
+    expect(got.incomplete).toBe(true)
+    expect(got.errors).toHaveLength(1)
+    expect(got.errors[0].slice(0, got.errors[0].indexOf(':'))).toBe('scoped_eperm')
+    expect(got.viaWorktree).toBe(0)
+  })
+
+  it('PRD §3.2：depth 0 的 ENOENT 是「确证没装依赖」而非没看清 ⇒ 仍算完整，口径保留给 (c)', () => {
+    const fs = scanFs({
+      entries: [{ name: 'pkg' }],
+      targets: {},
+      readdirThrows: [{ match: DEP_LINK_REL, code: 'ENOENT' }]
+    })
+    const got = scanDepsLinksViaWorktree(MAIN_NM, WT9, { fs, platform: 'win32' })
+    expect(got.incomplete).toBe(false)
+    expect(got.errors).toEqual([])
+    expect(got.samples).toHaveLength(1)
+    expect(norm(got.samples[0])).toContain('main_modules_enoent')
+  })
+
+  it('PRD §3.2：参数缺一个 ⇒ scan_skipped:missing_argument，一个 fs 调用都不发', () => {
+    const fs = scanFs({ entries: [{ name: 'pkg' }], targets: { pkg: `${WT9_NM}/x` } })
+    for (const [mainNm, wt] of [
+      [MAIN_NM, ''],
+      ['', WT9]
+    ]) {
+      const got = scanDepsLinksViaWorktree(mainNm, wt, { fs, platform: 'win32' })
+      expect(got.total).toBe(0)
+      expect(got.incomplete).toBe(true)
+      expect(got.errors).toEqual(['scan_skipped:missing_argument'])
+    }
+    expect(fs.used).toEqual([])
   })
 
   it('大小写与反斜杠只在 win32 上不敏感：同一份 target 串，POSIX 判 0 条', () => {

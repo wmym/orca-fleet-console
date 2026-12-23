@@ -19,7 +19,12 @@
  * 三条入选判据按顺序跑，任一条不过就跳过并记一个枚举 reason（读侧要能机读地数「因为什么没删」）：
  * 1. `git merge-base --is-ancestor <branch> <mainline>` 退出码 0。判据是「分支是主线的**祖先**」，
  *    不是「diff 为空」（未并的分支相对主线也可以零差异）、也不是「任务状态是 done」（done 只代表
- *    审核人放过，不代表合过）。
+ *    审核人放过，不代表合过）。**这条判据的分支名来自库里，不是来自那棵树**（PRD §3.3）：期间有人在
+ *    树里 `git checkout` 换了分支、或 `--detach` 出来提交了新东西，库里那条分支照样「已并入」，而 remove
+ *    删掉的是 HEAD 上那些只存在于这棵树里的提交。于是在主线侧问过分支之后，再在**树内**对 HEAD 问一次
+ *    同一条祖先关系（cwd = worktreePath）：未并入 → `head_not_merged`，读不到 → `probe_unavailable`。
+ *    库里登记的普通分支两者都恒真（HEAD == 分支尖），所以这一档不改变既有分支的结论，只把「名字对不上
+ *    树」的那一类拦下来。
  * 2. 工作树干净。**这里必须处理一个真机陷阱**：`git status --porcelain -uall` 会因为 LF→CRLF 归一化
  *    （以及 `--no-optional-locks` 下无法回写刷新过的 index）把文件报成已修改，而 `git diff` 输出是
  *    **零字节**（真机 agent-T-139 实测：status 有一行 ` M .../orca-runner.mjs`，diff 为空）。只信
@@ -60,6 +65,16 @@
  * `deps_via_worktree` 结局 + `recycle.deps_via_worktree` 审计，把「先重接链接再回收」写在 `item.detail`
  * 里交给操作者。闸门不是失败：`apply:true` 仍返回 `ok:true`，只是少删一个目录并留下证词；插件绝不
  * 代跑 `pnpm install`（那是用户环境的写操作），也绝不在插件里改主仓 `node_modules`。
+ *
+ * F-728 的扫描器**不抛错**，所以「什么都没读到」和「确实没有」在计数上长得一样（PRD §3.2）。它为此
+ * 给出 `incomplete` + `errors`：只要有该读的目录没读成（EACCES / ENOTDIR / 参数不全），本条就走独立
+ * 结局 `deps_scan_incomplete`，连 `worktree remove` 都不起——拿一份自己承认不完整的证词去删树，等于
+ * 没有证词。唯一的例外是主仓 `node_modules` 本身 ENOENT（非 pnpm 仓的确证缺席），那仍然照常回收。
+ *
+ * F-739 的壳收尾（`sweepDepsShell`）会**动磁盘**，所以它吃和写命令同一档纪律（PRD §3.4）：只有当这
+ * 条目的仓库归属已确认（`item.mainPath` 解得出来）且落在本轮授权范围里才准跑。`repo_unresolved` 恰恰
+ * 是「连自己的主仓都问不出来」，跨仓授权覆盖不到它，于是保留壳、把原因写进 detail，让读的人看见
+ * 「这里有个壳没动，是因为归属没确认」，而不是「没有壳」。干跑预报同口径——预报不许许下 apply 做不到的事。
  *
  * 还有一条同族陷阱：Windows 上 `git worktree list` 吐 `C:/Users/…`（正斜杠），而 store 里的
  * worktreePath 是宿主按平台拼的 `C:\\Users\\…`。直接比字符串**不会报错**，只会把每条候选都读成
@@ -271,6 +286,23 @@ export function createRecycleSurface({
   }
 
   /**
+   * 判据 1b（PRD §3.3）：**这棵树此刻检出的**那个 HEAD 是不是主线的祖先。与判据 1 同一条退出码口径，
+   * 只是 cwd 换成工作树本身（HEAD 只在那里有意义）、参数换成字面量 `HEAD`。
+   * 库里那条 `branch` 只是「当初建树时叫什么」的记录，它会过期：树内换分支、`--detach` 后另起提交，
+   * 判据 1 都照样绿，而 remove 掉的就是那些没并入的提交。
+   */
+  async function headMergedIntoMainline(worktreePath, mainline) {
+    const res = await runGit(
+      worktreePath,
+      ['--no-optional-locks', 'merge-base', '--is-ancestor', 'HEAD', mainline],
+      readTimeoutMs
+    )
+    if (res.ok) return { merged: true }
+    if (res.code === 1) return { merged: false }
+    return { merged: null, snippet: snippet(res.stderr) }
+  }
+
+  /**
    * 判据 2：工作树干净（CRLF 陷阱的处理点）。判据本体已抽到 host/worktree-clean.mjs——
    * T-149 的回合耗尽自动抢救用同一把尺，两处各写一遍迟早只修一边。
    * `eolOnly:true` = 「status 有内容但 diff 为空」这个假脏态（不是真干净），执行档据此才允许
@@ -341,6 +373,24 @@ export function createRecycleSurface({
     item.merged = merge.merged
     if (!merge.merged) return skip('not_merged')
 
+    // 判据 1b：库里那条分支说过话了，还得问树里的 HEAD（含 detached）。顺序钉在判据 1 之后、判据 2
+    // 之前——未并入的分支在上面就短路了，不必再为一棵注定不动的树多起一次 git。
+    const head = await headMergedIntoMainline(worktreePath, topology.mainline)
+    if (head.merged === null) {
+      item.detail = head.snippet
+      return skip('probe_unavailable')
+    }
+    if (!head.merged) {
+      const where =
+        topology.entries.find((entry) => samePath(entry.path, worktreePath))?.detached === true
+          ? '该树已 detach 出主线'
+          : `该树当前不再是分支 ${branch}`
+      item.detail =
+        `HEAD 未并入 ${topology.mainline}（库里登记的分支是 ${branch}，${where}）：` +
+        '树里可能有只存在于这份副本的提交，回收会连它们一起删掉'
+      return skip('head_not_merged')
+    }
+
     const clean = await worktreeClean(worktreePath)
     item.clean = clean.clean
     item.eolOnly = clean.eolOnly === true
@@ -389,6 +439,7 @@ export function createRecycleSurface({
    *
    * F-728 闸门排在**任何写命令之前**（连 `worktree remove` 都不起）：主仓 `node_modules` 里只要还有
    * 链接经过这棵树，删它就是删主仓的依赖图。判据不 raise、不把回收变成硬失败，只少删一个目录 + 落证词。
+   * 同一档拦截还管「扫描没读完」（PRD §3.2，结局 `deps_scan_incomplete`）：数不出来不等于数出来是 0。
    */
   async function execute(item) {
     const { worktreePath, branch } = item
@@ -401,6 +452,23 @@ export function createRecycleSurface({
       return item
     }
     const scan = scanDepsLinksViaWorktree(path.join(topology.mainPath, DEP_LINK_REL), worktreePath)
+    if (scan.incomplete === true) {
+      // PRD §3.2：这份证词自己承认没读完，`viaWorktree === 0` 在这里只意味着「没读到」，不意味着
+      // 「没有」。独立结局（既不占 removeFailed，也不占 depsViaWorktree——那两条说的都是数出来的东西），
+      // 并且和闸门一样**不占 recycle.apply 行**：什么都没删。
+      item.outcome = 'deps_scan_incomplete'
+      item.directory = 'present'
+      item.detail =
+        `depsScanIncomplete=${scan.errors.join(' ')}；` +
+        '主仓依赖目录没能完整枚举，先修读权限/路径再回收'
+      await audit(RECYCLE_AUDIT_KINDS.depsScanIncomplete, {
+        taskId: item.taskId,
+        errors: scan.errors,
+        samples: scan.samples,
+        partialViaWorktree: scan.viaWorktree
+      })
+      return item
+    }
     if (scan.viaWorktree > 0) {
       item.outcome = 'deps_via_worktree'
       item.directory = 'present'
@@ -645,6 +713,20 @@ export function createRecycleSurface({
       base.repoFilter = filterEcho(filter, repo)
     }
 
+    /**
+     * 收尾器的**动手许可**（PRD §3.4）：归属确认 + 授权覆盖，两样缺一就返回一句留在 detail 的原因。
+     * 跳过条目在判据里就短路了，从没走过下面候选的范围分支，所以这道许可得在这里单独问。
+     * `repo_unresolved` 的 `mainPath` 是 null——那不是「归属在范围外」，是「归属根本问不出来」，
+     * 这时候连 `allRepos:true` 都不构成许可：没人授权过去动一个不知道属于谁的目录。
+     */
+    const sweepHold = (item) => {
+      if (typeof item.mainPath !== 'string' || item.mainPath === '')
+        return '保留依赖壳：仓库归属未确认（问不出主仓），收尾器不动归属不明的目录'
+      if (filter !== null && !filter.some((mainPath) => samePath(mainPath, item.mainPath)))
+        return `保留依赖壳：归属仓 ${item.mainPath} 不在本轮授权范围（repo 过滤）内`
+      return null
+    }
+
     let executed = 0
     const items = []
     for (const item of assessed) {
@@ -652,10 +734,23 @@ export function createRecycleSurface({
         items.push(item)
         base.totals.skipped += 1
         base.skippedByReason[item.reason] = (base.skippedByReason[item.reason] ?? 0) + 1
-        if (!apply) base.totals.shellsPending += forecastShell(item, exists(item.worktreePath))
+        // F-748 的两个 reason = 「`git worktree remove` 从来没碰过这棵树、目录自然还在」，
+        // 也就是有壳可收尾。许可（§3.4）与动手分开判：先问该不该动，再看档别。
+        const shelled = PENDING_SHELL_REASONS.has(item.reason) && exists(item.worktreePath)
+        const hold = shelled ? sweepHold(item) : null
+        if (!apply) {
+          // 预报吃同一条许可：apply 档不会去收尾的壳，干跑不许把它数成「待后扫」——两列对不上账时，
+          // 审核人会以为点一次 apply 就能少一个残留目录。但「目录还在」是事实，没许可也照报，
+          // 只是那一格留在 detail 里说清为什么不动。
+          base.totals.shellsPending += forecastShell(item, shelled && hold === null)
+          if (shelled && hold !== null) item.directory = 'present'
+          if (hold !== null) item.detail = hold
+        }
         if (apply) {
-          if (taskId !== '' && PENDING_SHELL_REASONS.has(item.reason) && exists(item.worktreePath))
-            item.detail = describeShellSweep(await sweepDepsShell(item.worktreePath)) // 只留证词
+          // 许可到手才叫收尾器（只留证词）；否则 detail 说的是「为什么没动」，两种都不改判据结论。
+          // `taskId !== ''` 是 F-748 的点名纪律：全量 apply 不逐条摸磁盘，这道许可不能把它绕过去。
+          if (shelled && taskId !== '')
+            item.detail = hold ?? describeShellSweep(await sweepDepsShell(item.worktreePath))
           await audit(RECYCLE_AUDIT_KINDS.skipped, {
             taskId: item.taskId,
             branch: item.branch,
@@ -697,9 +792,12 @@ export function createRecycleSurface({
       // F-728 闸门：什么都没删，也就**不是** removeFailed（那条报的是「发过 remove 而没删掉」），
       // 更不能并进 dirPending（那是元数据已删、目录待清）。单独一列，读数才不撒谎。
       else if (item.outcome === 'deps_via_worktree') base.totals.depsViaWorktree += 1
+      // PRD §3.2 的另一半：同样是「一条写命令都没发」，但原因不同——一个是数出来的，一个是没数清。
+      else if (item.outcome === 'deps_scan_incomplete') base.totals.depsScanIncomplete += 1
       else base.totals.removeFailed += 1
       items.push(item)
-      if (item.outcome !== 'deps_via_worktree') {
+      // 两道 F-728 闸门都不占 `recycle.apply` 行（什么都没删，混进 apply 会让账目读成「删过了」）。
+      if (item.outcome !== 'deps_via_worktree' && item.outcome !== 'deps_scan_incomplete') {
         await audit(RECYCLE_AUDIT_KINDS.apply, {
           taskId: item.taskId,
           branch: item.branch,

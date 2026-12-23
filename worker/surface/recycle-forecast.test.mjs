@@ -9,6 +9,8 @@
 // 连带面实测：新增的 totals 键只撞了 recycle.test.mjs:1334 的精确 toEqual（同格 :1347 的键差集跟着补一项）；
 // 六处 items 精确断言（main-wiring:2191 / observer:3023 / recycle.git:168 / recycle.test:1034、1065、1316）
 // 分别是空清单、非 recycle 条目与 candidate 条目，一条没红，recycle.git.test.mjs 保持零 diff。
+// G3 的两次改动也走这两格：§3.2 的新 totals 键撞的还是上面那两处；§3.4 把 `repo_unresolved`
+// 从「必数」改成「看归属许可」，于是下面那条正向用例换成了对照格（目录事实仍照报）。
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -111,12 +113,37 @@ describe('F-753 §2.2 干跑预报：只统计不动手', () => {
     expect(out.totals).toMatchObject({ skipped: 2, shellsPending: 2 })
   })
 
-  it('正向 repo_unresolved（问不出拓扑但目录还在）同样预报——两个 reason 都得数', async () => {
+  it('正向 repo_unresolved：目录照报 present，但归属没问出来 ⇒ 不数进 shellsPending', async () => {
+    // PRD §3.4 改了这条口径：旧行为是两个 reason 都数、apply 档一律后扫，于是「问不出归属」的
+    // 目录也会被收尾器 rm 掉。现在许可与事实分开记账——预报必须和 apply 会不会动手对得上账，
+    // 否则审核人点一次 apply 就发现少清了一个。
     const { git, out } = await run({ answer: () => undefined, rows: [row()] })
 
     expect(out.items[0]).toMatchObject({ reason: 'repo_unresolved', directory: 'present' })
-    expect(out.totals).toMatchObject({ skipped: 1, shellsPending: 1 })
+    expect(out.items[0].detail).toContain('保留依赖壳')
+    expect(out.items[0].detail).toContain('归属')
+    expect(out.totals).toMatchObject({ skipped: 1, shellsPending: 0 })
     expect(git.writes()).toEqual([])
+  })
+
+  it('许可看的是归属而非 reason 名：同是 worktree_unregistered，范围外不数、范围内数', async () => {
+    // 上一条的反面：拦下来的不是「某个 reason」，而是「动一个没授权的去向不明的目录」。
+    // 少了这组对照，许可写成 reason 黑名单也全绿。
+    const outOfScope = await run({
+      answer: unregistered,
+      rows: [row()],
+      params: { repo: '/other' }
+    })
+    expect(outOfScope.out.items[0]).toMatchObject({
+      reason: 'worktree_unregistered',
+      directory: 'present'
+    })
+    expect(outOfScope.out.items[0].detail).toContain('不在本轮授权范围')
+    expect(outOfScope.out.totals.shellsPending).toBe(0)
+
+    const inScope = await run({ answer: unregistered, rows: [row()], params: { repo: 'repo' } })
+    expect(inScope.out.items[0].detail).toBeNull()
+    expect(inScope.out.totals.shellsPending).toBe(1)
   })
 
   it('反向对照：集合外的 reason（outside_namespace / not_merged）directory 仍是 null', async () => {

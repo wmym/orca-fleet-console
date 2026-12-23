@@ -258,6 +258,8 @@ const recycleSurface = (worktreePath, rows) => {
       { stdout: wtList([entry('/repo', 'main')]) }
     ],
     'merge-base --is-ancestor fleet-agent/T-1 main': { stdout: '' },
+    // PRD §3.3：判据 1 之后还要证树里的 HEAD 也已并入主线（登记的分支名可能是旧的）。
+    'merge-base --is-ancestor HEAD': { stdout: '' },
     'status --porcelain --untracked-files=all': { stdout: '' },
     'diff --quiet HEAD --': { stdout: '' },
     'branch --list fleet-agent/T-1': { stdout: '' },

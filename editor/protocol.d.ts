@@ -238,11 +238,25 @@ declare module 'orca' {
       output: { taskId: string; chain: FleetWhyChainEntry[] }
     }
     /**
-     * 板首屏计时上报（D13）：name 只允许两个口径，ms 必须是有限且不小于 0 的数字。
-     * 合法输入写一条 kind='board.metric' 审计（detail 含 { name, ms }）；非法输入被 worker 拒绝。
+     * 板首屏计时上报（D13）：name 只允许下面 **4** 个口径，ms 必须是有限且不小于 0 的数字。
+     * 白名单单点在 `worker/main.mjs` 的 `BOARD_METRIC_NAMES`，与 `editor/board.tsx` 的
+     * `BoardMetricName` 逐字一致（三侧由 editor/protocol.test.ts 对拍钉住）：
+     * - `first-frame-ms`：mount → 空态首帧提交（§4.2 首屏验收线的口径）。
+     * - `first-data-frame-ms`：mount → 第一份**含数据**快照 render 完成后的下一帧。
+     * - `snapshot-rpc-ms`（D75 归因）：mount 后第一次 fleet.snapshot 发起 → 返回。大 → 主因在桥/RPC。
+     * - `data-to-frame-ms`（D75 归因）：含数据快照 render 提交 → 帧回调真的触发。大 → 主因在合成/帧调度。
+     * 合法输入写一条 kind='board.metric' 审计（detail 含 { name, ms }）；非法输入被 worker 拒绝
+     * （越界值另记一条 board.metric.rejected，不是静默丢弃）。
      */
     'fleet.reportMetric': {
-      input: { name: 'first-frame-ms' | 'first-data-frame-ms'; ms: number }
+      input: {
+        name:
+          | 'first-frame-ms'
+          | 'first-data-frame-ms'
+          | 'snapshot-rpc-ms'
+          | 'data-to-frame-ms'
+        ms: number
+      }
       output: { ok: true }
     }
   }

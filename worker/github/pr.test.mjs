@@ -4,6 +4,8 @@
 // 以及 allowLocalDirectGit 闸门：关掉时 push 与 POST 都不发生。
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { execFile as nodeExecFile } from 'node:child_process'
+import { promisify } from 'node:util'
 
 import {
   MAX_PR_TITLE_LENGTH,
@@ -17,6 +19,18 @@ import {
   bindDirectGitPolicy,
   createDirectGitPolicy
 } from '../host/direct-git-policy.mjs'
+
+const runExec = promisify(nodeExecFile)
+/** 真 git 只读探针（`config --get-all`），不联网、不 push、不写任何仓库。 */
+const gitProbe = (args) =>
+  runExec('git', args, {
+    cwd: process.cwd(),
+    env: { ...globalThis.process?.env, GH_TOKEN: TOKEN, GIT_TERMINAL_PROMPT: '0' },
+    windowsHide: true
+  })
+/** 取生产 argv 里所有 `-c` 的值（从真 argv 抠，而不是另抄一份——抄了就测不到真形状）。 */
+const dashCValues = (args) =>
+  args.reduce((acc, arg, i) => (arg === '-c' ? [...acc, args[i + 1]] : acc), [])
 
 const TOKEN = 'ghs_supersecret_token_value'
 const WORKTREE = 'D:/worktrees/DeepTutor-agent-T-31'
@@ -75,7 +89,19 @@ describe('createPullRequest 成功路径', () => {
     expect(args.join(' ')).not.toContain(TOKEN)
     expect(args).toContain('-c')
     expect(args).toContain('credential.helper=')
-    const helper = args.find((arg) => arg.startsWith('!f('))
+    // §1.3（CodeRabbit 5020688137）：两条 `-c` 都必须是 `key=value`。修复前第二条传的是
+    // 裸 helper 片段（`!f() { … }; f`），Git 2.56.1 报 `unable to parse command-line config`
+    // 并 exit 128，push 一条都发不出去。
+    const cValues = dashCValues(args)
+    expect(cValues).toHaveLength(2)
+    for (const value of cValues) {
+      expect(value, `-c 的值必须是 key=value 形态，收到 ${JSON.stringify(value)}`).toMatch(
+        /^[A-Za-z][A-Za-z0-9._-]*=/
+      )
+    }
+    const helper = cValues.find((value) => value.includes('!f('))
+    expect(helper).toBeDefined()
+    expect(helper.startsWith('credential.helper=!f(')).toBe(true)
     expect(helper).toContain('GH_TOKEN')
     expect(helper).not.toContain(TOKEN)
     const pushUrl = args.find((arg) => arg.startsWith('https://github.com/'))
@@ -125,6 +151,49 @@ describe('createPullRequest 成功路径', () => {
     expect(pushUrl).toBe('https://github.com/wmym/DeepTutor-fork.git')
     const body = JSON.parse(fetchFn.mock.calls[0][1].body)
     expect(body.head).toBe('wmym:fleet-agent/agent-T-31')
+  })
+})
+
+describe('§1.3 push 凭据参数能被真 git 解析（不联网、只读 config）', () => {
+  /** 生产 argv 里 `-c` 那几对（push 之前 git 必须吃下的部分；`-C <worktree>` 与解析缺陷无关，不带）。 */
+  const productionPairs = async () => {
+    const { fn, execFile } = build()
+    await fn(BASE_INPUT)
+    return dashCValues(execFile.mock.calls[0][1]).flatMap((value) => ['-c', value])
+  }
+
+  it('照抄生产 argv 的 -c 段跑 `config --get-all credential.helper`：exit 0 且 helper 片段读得回来', async () => {
+    const pairs = await productionPairs()
+    expect(pairs).toHaveLength(4)
+    const out = await gitProbe([...pairs, 'config', '--get-all', 'credential.helper'])
+    // 修复前这一句正是评审报告里的那次失败：fatal: unable to parse command-line config / exit 128。
+    expect(out.stdout).toContain('!f() { echo "username=x-access-token"')
+    expect(out.stdout).toContain('${GH_TOKEN}')
+    expect(out.stdout).not.toContain(TOKEN)
+  })
+
+  it('负例：helper 片段裸着传（修复前的形态）会被 git 拒成解析错', async () => {
+    const pairs = await productionPairs()
+    const bare = pairs[3].slice('credential.helper='.length)
+    expect(bare.startsWith('!f(')).toBe(true)
+    const failure = await gitProbe([
+      '-c',
+      'credential.helper=',
+      '-c',
+      bare,
+      'config',
+      '--get-all',
+      'credential.helper'
+    ]).catch((error) => error)
+    if (failure instanceof Error) {
+      expect(String(failure.stderr ?? failure.message)).toMatch(
+        /unable to parse command-line config|key does not contain a section/
+      )
+      return
+    }
+    // 早于 2.56 的 git 容忍裸片段：这里不谎报它复现了缺陷，只要求两种形态都能过，
+    // 真正的闸是上面那条 key=value 形态断言（改回裸片段在受影响 git 上必红）。
+    expect(failure.stdout).toContain('${GH_TOKEN}')
   })
 })
 
@@ -316,5 +385,63 @@ describe('PR 元数据构造', () => {
     })
     expect(noIssue).not.toContain('Fixes #')
     expect(noIssue).toContain('## 清单')
+  })
+
+  // PRD v0.1.1 §1.2（CodeRabbit 5020688129）：这条正文是写给上游评审员的，
+  // 「已完成本地单元测试」+ `- [x]` 而工作流其实没跑过测试，等于伪造测试结论。
+  it('buildPrBody：默认（未传验证结果）不勾选也不宣称本地测试通过，并写明未在本工作流中验证', () => {
+    const body = buildPrBody({
+      taskTitle: '修复派发竞态',
+      prompt: 'p',
+      issueNumber: null,
+      headBranch: 'fleet-agent/agent-T-31',
+      baseBranch: 'dev'
+    })
+    expect(body).not.toMatch(/已完成本地单元测试|本地单元测试已通过/)
+    expect(body).not.toContain('- [x] 本地单元测试通过')
+    expect(body).toContain('- [ ] 本地单元测试通过')
+    expect(body).toMatch(/未在本工作流中验证/)
+    // 未验证不等于什么都不说：head/base 与「以 PR checks 为准」仍在。
+    expect(body).toContain('fleet-agent/agent-T-31')
+    expect(body).toContain('上游 CI 与集成回归结果以 PR checks 为准')
+  })
+
+  it('buildPrBody：只有调用方明确传入已验证结果才勾选（testResult 为 true 或 { verified: true }）', () => {
+    const input = {
+      taskTitle: '修复派发竞态',
+      prompt: 'p',
+      issueNumber: null,
+      headBranch: 'b',
+      baseBranch: 'dev'
+    }
+    for (const testResult of [true, { verified: true }]) {
+      const body = buildPrBody({ ...input, testResult })
+      expect(body).toContain('- [x] 本地单元测试通过')
+      expect(body).not.toContain('- [ ] 本地单元测试通过')
+      expect(body).not.toMatch(/未在本工作流中验证/)
+    }
+  })
+
+  it('buildPrBody：含糊的 testResult（false / null / {verified:false} / 字符串）仍按未验证处理', () => {
+    const input = {
+      taskTitle: 't',
+      prompt: 'p',
+      issueNumber: null,
+      headBranch: 'b',
+      baseBranch: 'dev'
+    }
+    const ambiguous = [
+      undefined,
+      null,
+      false,
+      { verified: false },
+      { command: 'npm test' },
+      'passed'
+    ]
+    for (const testResult of ambiguous) {
+      const body = buildPrBody({ ...input, testResult })
+      expect(body).toContain('- [ ] 本地单元测试通过')
+      expect(body).toMatch(/未在本工作流中验证/)
+    }
   })
 })

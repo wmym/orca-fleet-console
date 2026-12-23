@@ -12,7 +12,10 @@
  *   本地 main 有歧义；调度器派发的任务都带 base（workspace.create 的 baseBranch），缺 base
  *   的任务还没进评审态，本就没有可审的 diff。错误文案给出可操作提示。
  * - 分页：按行切，每页 ≤ pageSize 字节（默认 64KiB；逐行累加 UTF-8 字节数 + 每行换行 1B），
- *   加下一行会超预算时换页；单行本身超预算（如压缩产物）独占一页——无法按行内切，如实保留。
+ *   加下一行会超预算时换页；单行本身超预算（如压缩产物、base64 内联图）不再独占一页——PRD §2.3
+ *   要求**行内按 ≤ min(4KiB, pageSize-1) 字节切块**后顺序入页，于是每页体积有界、单页响应也
+ *   有界（旧口径下 200KB 的一行会产出一页 200KB，桥与 pre 渲染都被击穿）。`lines` 仍是
+ *   diff 的原始行数（切块只是分页手段，不谎报行数）。
  *   总页数超过 maxPages（默认 256，防御性上限 ≈16MiB diff）时返回 error，引导去终端看完整 diff。
  *   页大小取 64KiB 而非 256KiB：单页 patch + 元数据进 JSON 后远低于桥的 256KiB/1MiB 双上限，
  *   编辑器 pre 渲染 64KiB 文本也不卡（F-402「大 diff 分页不卡」）。
@@ -52,6 +55,12 @@ import { defaultDirectGitPolicy } from './direct-git-policy.mjs'
 
 /** 单页字节预算（UTF-8，含每行结尾换行 1B）。PRD 非功能项：diff 每页 ≤256KiB，这里取 64KiB。 */
 export const DEFAULT_GIT_DIFF_PAGE_BYTES = 64 * 1024
+/**
+ * PRD §2.3：超长单行（压缩产物、base64 内联图、lock 文件的一行）的**行内切块**字节预算。
+ * 取 4KiB ≈ PRD 建议的 2000~4000 字符量级：既让「一页只装一行」的旧退化（一行多大页就多大）
+ * 变成有界，又不会把 64KiB 的页切成几百块而白白多跑几页。真正的上限是 `min(这个值, pageSize-1)`。
+ */
+export const DEFAULT_GIT_DIFF_LINE_CHUNK_BYTES = 4 * 1024
 /** 分页数防御上限：超过说明 diff 大到地图内审阅没有意义（≈16MiB），引导去终端看。 */
 export const DEFAULT_GIT_DIFF_MAX_PAGES = 256
 /** 单次 git diff 超时上限（毫秒）。 */
@@ -125,6 +134,35 @@ export function parsePorcelainStatus(stdout, max = DIRTY_FILE_COUNT_MAX) {
     }
   }
   return out
+}
+
+/**
+ * PRD §2.3：把一行超长的文本按 **UTF-8 字节**预算切成有序小块（纯函数，测试可单独钉）。
+ * 逐码点累加，所以 emoji / 代理对不会被切成两半；单码点本身超过预算时那一块会略超（切不动，
+ * 但仍然是有界的一小块，不会把整行塞进一页）。返回块数 ≥1，空串 → `['']`。
+ * @param {string} line
+ * @param {number} limit 每块最大字节数（<1 或非数字按 1 处理）
+ * @returns {string[]}
+ */
+export function chunkLongLine(line, limit) {
+  const max = Number.isFinite(limit) && limit >= 1 ? Math.trunc(limit) : 1
+  const text = typeof line === 'string' ? line : ''
+  if (Buffer.byteLength(text, 'utf8') <= max) return [text]
+  const chunks = []
+  let buf = ''
+  let bytes = 0
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, 'utf8')
+    if (bytes + size > max && buf !== '') {
+      chunks.push(buf)
+      buf = ''
+      bytes = 0
+    }
+    buf += ch
+    bytes += size
+  }
+  if (buf !== '' || chunks.length === 0) chunks.push(buf)
+  return chunks
 }
 
 /**
@@ -292,23 +330,35 @@ export function createGitDiff({
       // 按行切页（UTF-8 字节预算；结尾换行的空尾巴不算一行）。
       const lines = stdout.split('\n')
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+      // PRD §2.3：整行塞页的旧口径让「一行 200KB」直接产出一页 200KB（乃至更大的响应）——
+      // 页数上限只挡得住多行，挡不住单行。块预算取 min(默认 4KiB, pageSize-1)：减 1 是给
+      // 行尾换行留位置，这样「一块 + 换行」必然装得进一页；pageSize < 2 时按 1 兜底（仍是小块）。
+      const chunkBudget = Math.max(1, Math.min(pageSize - 1, DEFAULT_GIT_DIFF_LINE_CHUNK_BYTES))
       const pages = []
       let current = []
       let currentBytes = 0
+      let chunkedLines = 0
       for (const line of lines) {
-        const lineBytes = Buffer.byteLength(line, 'utf8') + 1
-        if (current.length > 0 && currentBytes + lineBytes > pageSize) {
-          pages.push(current)
-          current = []
-          currentBytes = 0
+        const oversized = Buffer.byteLength(line, 'utf8') + 1 > pageSize
+        const pieces = oversized ? chunkLongLine(line, chunkBudget) : [line]
+        if (oversized) chunkedLines += 1
+        for (const piece of pieces) {
+          const lineBytes = Buffer.byteLength(piece, 'utf8') + 1
+          if (current.length > 0 && currentBytes + lineBytes > pageSize) {
+            pages.push(current)
+            current = []
+            currentBytes = 0
+          }
+          current.push(piece)
+          currentBytes += lineBytes
         }
-        current.push(line)
-        currentBytes += lineBytes
       }
       if (current.length > 0 || pages.length === 0) pages.push(current)
       if (pages.length > maxPages) {
         return {
-          error: `diff 过大（${lines.length} 行 → ${pages.length} 页，超过 ${maxPages} 页上限），请在终端查看完整 diff`
+          error:
+            `diff 过大（${lines.length} 行 → ${pages.length} 页，超过 ${maxPages} 页上限），请在终端查看完整 diff` +
+            (chunkedLines > 0 ? `（其中 ${chunkedLines} 行超长已按 ≤${chunkBudget}B 切块）` : '')
         }
       }
       const target = Math.min(Math.max(1, Math.floor(page)), pages.length)

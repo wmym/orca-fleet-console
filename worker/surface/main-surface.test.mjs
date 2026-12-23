@@ -89,10 +89,16 @@ describe('main.mjs 展示面接线', () => {
     await flush()
     const updates = fake.callsOf('statusBar.update')
     expect(updates.length).toBeGreaterThanOrEqual(2)
-    // 首帧取决于 workspace.list 的异步时序，只钉形状：running 项文本口径 + 告警先隐藏。
+    // 首帧取决于 workspace.list 的异步时序，只钉形状：running 项文本口径 + 告警先隐藏
+    //（PRD §2.2：隐藏帧也显式带常态 tooltip，覆盖事故期写下的宿主授权文案）。
     expect(updates[0].params.id).toBe('fleet-running')
     expect(updates[0].params.text).toMatch(/^运行中 \d+ \/ 名额 \d+$/)
-    expect(updates[1].params).toEqual({ id: 'fleet-alert', visible: false })
+    expect(updates[1].params).toEqual({
+      id: 'fleet-alert',
+      visible: false,
+      tooltip: expect.any(String)
+    })
+    expect(updates[1].params.tooltip).not.toContain('重新批准')
     expect(ctx.surface.commandsRegistered).toBe(5)
     expect([...fake.registered.keys()].sort()).toEqual(Object.values(FLEET_COMMANDS).sort())
     ctx.observer.stop()

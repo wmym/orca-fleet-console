@@ -11,7 +11,7 @@
  * 而 listSessions 的 `totalTokens` 是**会话累计**口径，两者不能直接相加，否则每 tick 重复入账。
  * 这里用「任务在 store 里已入账的 tokens」当差分基线：
  *
- *   delta = Σ(该任务 workspace 下所有会话的 totalTokens) − (store.getUsage(taskId).tokens ?? 0)
+ *   delta = Σ(该任务全部 workspace 下所有会话的 totalTokens，按 sessionId 去重) − (store.getUsage(taskId).tokens ?? 0)
  *   delta > 0 才 updateUsage({ tokens: delta })
  *
  * 选它而不是另建一份 kv/内存水位线，理由：
@@ -47,25 +47,53 @@ function asTokenCount(value) {
 }
 
 /**
- * 某个 workspace 的会话累计 tokens 之和（只认 workspaceId 精确匹配的行）。
+ * 一批 workspace 的会话累计 tokens 之和（5.4：任务历次 launched 的全部 workspace，不是一个）。
+ * 只认 workspaceId 命中集合的行；同一 `sessionId` 只计第一次（同一条会话可能同时出现在多个
+ * workspace 的历史页里，双计会让水位线虚高，而这条通道的已知偏差只能是「漏记」）。
+ * 没有可用 sessionId 的行（宿主残缺/脏值）逐行计——没有可去重的身份，宁可漏不可重的口径由
+ * workspaceId 精确匹配那一步兜住。
  * 宿主返回的行形状（plugin-host-api-agent-history.ts:26-59）：
  * `{ sessionId, agent, title, workspaceId: string|null, hostId, branch, createdAt, updatedAt,
  *    messageCount, totalTokens, running }`。
  * workspaceId 为 null 的行（本机历史里找不到对应 workspace）不计入——归不到某个任务就不记。
+ * @param {unknown} sessions listSessions 的 sessions 数组（非数组按空处理）
+ * @param {Iterable<unknown>} workspaceIds 该任务时间线里出现过的 workspace id（'launched' 的 runId）
+ * @returns {number} 累计 tokens（无匹配行时 0）
+ */
+export function sumWorkspacesSessionTokens(sessions, workspaceIds) {
+  const wanted = new Set(
+    (Array.isArray(workspaceIds) ? workspaceIds : [...(workspaceIds ?? [])]).filter(
+      (id) => typeof id === 'string' && id !== ''
+    )
+  )
+  if (wanted.size === 0) return 0
+  if (!Array.isArray(sessions)) return 0
+  let total = 0
+  const seenSessions = new Set()
+  for (const session of sessions) {
+    if (!session || typeof session !== 'object') continue
+    const row = /** @type {{ workspaceId?: unknown, sessionId?: unknown, totalTokens?: unknown }} */ (
+      session
+    )
+    if (typeof row.workspaceId !== 'string' || !wanted.has(row.workspaceId)) continue
+    if (typeof row.sessionId === 'string' && row.sessionId !== '') {
+      if (seenSessions.has(row.sessionId)) continue
+      seenSessions.add(row.sessionId)
+    }
+    total += asTokenCount(row.totalTokens)
+  }
+  return total
+}
+
+/**
+ * 某个 workspace 的会话累计 tokens 之和（单 workspace 是上面那条的特例，口径只有一处实现）。
  * @param {unknown} sessions listSessions 的 sessions 数组（非数组按空处理）
  * @param {string|null|undefined} workspaceId 任务的 workspace id（'launched' 事件的 runId）
  * @returns {number} 累计 tokens（无匹配行时 0）
  */
 export function sumWorkspaceSessionTokens(sessions, workspaceId) {
   if (typeof workspaceId !== 'string' || workspaceId === '') return 0
-  if (!Array.isArray(sessions)) return 0
-  let total = 0
-  for (const session of sessions) {
-    if (!session || typeof session !== 'object') continue
-    if (/** @type {{ workspaceId?: unknown }} */ (session).workspaceId !== workspaceId) continue
-    total += asTokenCount(/** @type {{ totalTokens?: unknown }} */ (session).totalTokens)
-  }
-  return total
+  return sumWorkspacesSessionTokens(sessions, [workspaceId])
 }
 
 /**

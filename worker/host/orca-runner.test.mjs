@@ -1,7 +1,16 @@
 // worker/host/orca-runner.mjs 回归测试：launch 的参数映射（worktree 名/base/agent 别名/prompt），
 // resume 从时间线定位 workspaceId/sessionId 与答复注入，cancel 定位终端。host 用 fake（orca-host 形状）。
 
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -14,6 +23,7 @@ import {
   classifyDispatchFailure,
   classifyHeadlessEvent,
   collectLaunchedPaneKeys,
+  collectLaunchedWorkspaceIds,
   createOrcaRunner as createOrcaRunnerRealFs,
   DEFAULT_HEADLESS_MAX_TURNS,
   DEFAULT_HEADLESS_MODEL,
@@ -71,7 +81,7 @@ import {
 // WP3.2 收尾指令的两个常量单点定义在 hooks 侧，runner 的注入必须拼同一份文本。
 import { FLEET_WRAP_UP_DIRECTIVE, FLEET_WRAP_UP_MARKER } from '../hooks/fleet-hooks.mjs'
 // code 字面量单点定义在 usage.mjs（host 层与调度层共用，互不 import）。
-import { RUNNER_USAGE_UNSUPPORTED } from './usage.mjs'
+import { RUNNER_USAGE_UNSUPPORTED, computeUsageCredit } from './usage.mjs'
 import { EMPTY_SPIN_MTIME_GRACE_MS } from './spin-gate.mjs'
 // D72：审计事件名与通道常量都从 worktree-deps 取，测试不写第二份字面量。
 import {
@@ -104,6 +114,26 @@ const INERT_DEP_FS = {
 
 const createOrcaRunner = (host, opts = {}) =>
   createOrcaRunnerRealFs(host, { depFs: INERT_DEP_FS, ...opts })
+
+/** POSIX 才有属主/位掩码语义；Windows 上 st.mode 恒是 0o40777 一类，实现与测试同一道闸。 */
+const POSIX_MODE = typeof process.getuid === 'function'
+
+/**
+ * 5.1：本机能否创建符号链接（Windows 非开发者模式/无权限会 EPERM）。真实链接负例的前提探测——
+ * 建不了就跳过那两条，fs 注入的负例不受影响，始终会跑。
+ */
+const CAN_SYMLINK = await (async () => {
+  const probe = await mkdtemp(join(tmpdir(), 'fleet-symlink-probe-'))
+  try {
+    await writeFile(join(probe, 'target.txt'), 'x')
+    await symlink(join(probe, 'target.txt'), join(probe, 'link.txt'))
+    return true
+  } catch {
+    return false
+  } finally {
+    await rm(probe, { recursive: true, force: true })
+  }
+})()
 
 /** 回查不到 worktreePath 时的依赖结论（D72：launch 的两个底座出口恒带这两个键）。 */
 const NO_PATH_DEPS = {
@@ -357,7 +387,19 @@ describe('createOrcaRunner.launch', () => {
 })
 
 describe('createOrcaRunner.resume / cancel', () => {
-  it('时间线有 sessionId：agent.resume 用 workspaceId/agent/sessionId；answer 经 terminal.sendText 注入 paneKey', async () => {
+  /** 底座 A 的时间线替身：launched 带 runId/paneKey/sessionId（paneKey 可省，测兜底）。 */
+  const tuiLaunch = (payload = {}) => ({
+    'T-9': [
+      {
+        id: 2,
+        taskId: 'T-9',
+        kind: 'launched',
+        payload: { runId: 'identity:w9', paneKey: 'term-9', sessionId: 'sess-77', ...payload }
+      }
+    ]
+  })
+
+  it('时间线有 sessionId：agent.resume 用 workspaceId/agent/sessionId；answer 发往 resume 新开的终端（5.2）', async () => {
     const host = fakeHost()
     const store = fakeStore({
       'T-9': [
@@ -368,13 +410,7 @@ describe('createOrcaRunner.resume / cancel', () => {
           payload: { from: 'queued', to: 'running' },
           at: '2026-01-01T00:00:00Z'
         },
-        {
-          id: 2,
-          taskId: 'T-9',
-          kind: 'launched',
-          payload: { runId: 'identity:w9', paneKey: 'term-9', sessionId: 'sess-77' },
-          at: '2026-01-01T00:00:01Z'
-        }
+        ...tuiLaunch()['T-9']
       ]
     })
     const runner = createOrcaRunner(host, { store })
@@ -385,11 +421,61 @@ describe('createOrcaRunner.resume / cancel', () => {
       agent: 'claude',
       sessionId: 'sess-77'
     })
+    // 5.2：agent.resume 返回 terminalId 时答复必须发给那个终端——发往旧 paneKey 就是把文本投给
+    // 已经没有会话的壳（真机形状：resume 开新终端，旧终端停在提示符）。
     expect(host.terminal.sendText).toHaveBeenCalledWith({
-      terminalId: 'term-9',
+      terminalId: 'term-10',
       text: '按方案 B 继续',
       enter: true
     })
+  })
+
+  it('5.2 文本来源与无头一致：task.text 单独给出也注入（调度器 resumeClaimed 只带 task.text）', async () => {
+    const host = fakeHost()
+    const runner = createOrcaRunner(host, { store: fakeStore(tuiLaunch()) })
+    const handle = await runner.resume({ ...TASK, text: 'app.py 里没有 greet' }, {})
+    expect(host.terminal.sendText).toHaveBeenCalledWith({
+      terminalId: 'term-10',
+      text: 'app.py 里没有 greet',
+      enter: true
+    })
+    expect(handle).toEqual({ runId: 'identity:w9', paneKey: 'term-10' })
+  })
+
+  it('5.2 task.text 优先于 opts.answer（与无头 `task.text ?? opts.answer` 同一取值顺序）', async () => {
+    const host = fakeHost()
+    const runner = createOrcaRunner(host, { store: fakeStore(tuiLaunch()) })
+    await runner.resume({ ...TASK, text: '队列里的答复' }, { answer: '调用方另给的文本' })
+    expect(host.terminal.sendText.mock.calls[0][0].text).toBe('队列里的答复')
+  })
+
+  it('5.2 resume 不返回 terminalId：sendText 与返回 paneKey 都回落旧 payload.paneKey（同源）', async () => {
+    const host = fakeHost({ agentResume: { started: true } })
+    const runner = createOrcaRunner(host, { store: fakeStore(tuiLaunch()) })
+    const handle = await runner.resume(TASK, { answer: '继续' })
+    expect(host.terminal.sendText).toHaveBeenCalledWith({
+      terminalId: 'term-9',
+      text: '继续',
+      enter: true
+    })
+    expect(handle).toEqual({ runId: 'identity:w9', paneKey: 'term-9' })
+  })
+
+  it('5.2 没有文本就不投；空白 text 按无文本处理（trim 口径同无头）；无终端可投时不投也不崩', async () => {
+    const host = fakeHost()
+    const runner = createOrcaRunner(host, { store: fakeStore(tuiLaunch()) })
+    await runner.resume(TASK, {})
+    expect(host.terminal.sendText).not.toHaveBeenCalled()
+    await runner.resume({ ...TASK, text: '   ' }, { answer: '' })
+    expect(host.terminal.sendText).not.toHaveBeenCalled()
+
+    // launched 没记 paneKey 且 resume 也没给终端：没有可确认的投递目标就不发（发给 undefined = 宿主报错）。
+    const noPaneHost = fakeHost({ agentResume: { started: true } })
+    const noPane = createOrcaRunner(noPaneHost, {
+      store: fakeStore({ 'T-9': [{ kind: 'launched', payload: { runId: 'w9', sessionId: 's' } }] })
+    })
+    expect(await noPane.resume(TASK, { answer: 'x' })).toEqual({ runId: 'w9', paneKey: undefined })
+    expect(noPaneHost.terminal.sendText).not.toHaveBeenCalled()
   })
 
   it('resume 的 agent 参数同样按 agentKind 解析：qoder / qoder-cn 透传不映射', async () => {
@@ -1429,6 +1515,200 @@ describe('D22c 提示词文件通道：正文永不进 argv', () => {
 })
 
 /**
+ * 5.1（CodeRabbit 5020704385）：提示词文件路径按 taskId 可预测，防线因此不能靠「猜不到路径」，
+ * 只能靠「即便猜到也写不进去」——目录私有 + 文件独占创建（`wx`），且清理只动自己写过的那个文件。
+ * 注入替身断言标志/权限/拒绝分支；真实链接两条在能建链的环境跑（Windows 无权限时跳过）。
+ */
+describe('5.1 提示词文件写入拒绝跟随已存在条目', () => {
+  const FILE = '/tmp/fleet-dispatch/T-8.prompt.txt'
+  const DIR = '/tmp/fleet-dispatch'
+
+  /**
+   * 有状态 fs 端口：`dir`/`file` 给出 lstat 的形状（null = 条目不存在），文件存在时 writeFile 抛
+   * EEXIST（正是 `wx` 的语义），unlink 会把文件条目清掉。
+   * @param {{ dir?: { kind: string, mode?: number, uid?: number }, file?: { kind: string, mode?: number }|null,
+   *   primitives?: string[] }} [shape] primitives 用于造「调度器那种没有 lstat 的内存 fs」
+   */
+  function dispatchFsPort({ dir = { kind: 'dir', mode: 0o700 }, file = null, primitives } = {}) {
+    const calls = { mkdir: [], writeFile: [], unlink: [] }
+    let fileEntry = file
+    const asStat = (kind, extra = {}) => ({
+      isSymbolicLink: () => kind === 'symlink',
+      isDirectory: () => kind === 'dir',
+      isFile: () => kind === 'file',
+      ...extra
+    })
+    const full = {
+      async mkdir(path, opts) {
+        calls.mkdir.push({ path, opts })
+      },
+      async lstat(path) {
+        if (path === FILE) {
+          if (fileEntry === null) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+          return asStat(fileEntry.kind, { mode: fileEntry.mode })
+        }
+        return asStat(dir.kind, { mode: dir.mode, uid: dir.uid })
+      },
+      async writeFile(path, text, opts) {
+        calls.writeFile.push({ path, text, opts })
+        if (fileEntry !== null) throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
+      },
+      async unlink(path) {
+        calls.unlink.push(path)
+        if (path === FILE) fileEntry = null
+      }
+    }
+    if (!Array.isArray(primitives)) return { calls, ...full }
+    const picked = { calls }
+    for (const name of primitives) picked[name] = full[name]
+    return picked
+  }
+
+  it('目录按 0o700 建、文件按 wx + 0o600 独占写（标志与权限的正面断言）', async () => {
+    const fs = dispatchFsPort()
+    await writeDispatchPromptFile(FILE, '正文', { fs })
+    expect(fs.calls.mkdir).toEqual([{ path: DIR, opts: { recursive: true, mode: 0o700 } }])
+    expect(fs.calls.writeFile).toEqual([
+      { path: FILE, text: '正文', opts: { encoding: 'utf8', flag: 'wx', mode: 0o600 } }
+    ])
+    expect(fs.calls.unlink).toEqual([])
+  })
+
+  it('派发目录本身是符号链接 → 拒写，一个字节都不落到链接指向的地方', async () => {
+    const fs = dispatchFsPort({ dir: { kind: 'symlink', mode: 0o700 } })
+    await expect(writeDispatchPromptFile(FILE, '正文', { fs })).rejects.toThrow(/符号链接/)
+    expect(fs.calls.writeFile).toEqual([])
+  })
+
+  it('派发目录不是目录（被文件占了）→ 拒写', async () => {
+    const fs = dispatchFsPort({ dir: { kind: 'file', mode: 0o600 } })
+    await expect(writeDispatchPromptFile(FILE, '正文', { fs })).rejects.toThrow(/不是目录/)
+    expect(fs.calls.writeFile).toEqual([])
+  })
+
+  it.skipIf(!POSIX_MODE)('派发目录允许组/其他用户访问 → 拒写（POSIX 才有位掩码语义）', async () => {
+    const fs = dispatchFsPort({ dir: { kind: 'dir', mode: 0o40775 } })
+    await expect(writeDispatchPromptFile(FILE, '正文', { fs })).rejects.toThrow(/拒绝写入/)
+    expect(fs.calls.writeFile).toEqual([])
+  })
+
+  it.skipIf(!POSIX_MODE)('派发目录属主不是当前用户 → 拒写（POSIX 才有属主语义）', async () => {
+    const fs = dispatchFsPort({
+      dir: { kind: 'dir', mode: 0o700, uid: (process.getuid?.() ?? 0) + 1000 }
+    })
+    await expect(writeDispatchPromptFile(FILE, '正文', { fs })).rejects.toThrow(/属主不是当前用户/)
+    expect(fs.calls.writeFile).toEqual([])
+  })
+
+  it('同任务上一轮派发留下的普通文件：先核验再删，仍只发一枪 wx 写（再派发不退回内联）', async () => {
+    const fs = dispatchFsPort({ file: { kind: 'file', mode: 0o600 } })
+    await writeDispatchPromptFile(FILE, '第二轮正文', { fs })
+    expect(fs.calls.unlink).toEqual([FILE])
+    expect(fs.calls.writeFile).toHaveLength(1)
+    expect(fs.calls.writeFile[0].opts.flag).toBe('wx')
+    expect(fs.calls.writeFile[0].text).toBe('第二轮正文')
+  })
+
+  it('文件位置是符号链接 → 拒写：一枪都不发，也不删别人放的链接', async () => {
+    const fs = dispatchFsPort({ file: { kind: 'symlink', mode: 0o777 } })
+    await expect(writeDispatchPromptFile(FILE, '正文', { fs })).rejects.toThrow(/拒绝写入以免跟随链接/)
+    expect(fs.calls.unlink).toEqual([])
+    // 核验在写之前：Windows 的 wx 对悬空链接是放行，这里必须一次都不发。
+    expect(fs.calls.writeFile).toEqual([])
+  })
+
+  it('文件位置是目录 → 同样拒写', async () => {
+    const fs = dispatchFsPort({ file: { kind: 'dir', mode: 0o700 } })
+    await expect(writeDispatchPromptFile(FILE, '正文', { fs })).rejects.toThrow(/不是普通文件/)
+    expect(fs.calls.unlink).toEqual([])
+  })
+
+  it('端口没有 lstat/unlink（调度器那种内存 fs）：已存在时拒覆盖，绝不盲写第二枪', async () => {
+    const fs = dispatchFsPort({
+      file: { kind: 'file', mode: 0o600 },
+      primitives: ['mkdir', 'writeFile']
+    })
+    await expect(writeDispatchPromptFile(FILE, '正文', { fs })).rejects.toThrow(/无法核验归属/)
+    expect(fs.calls.writeFile).toHaveLength(1)
+  })
+
+  it('清理只动自己的文件：条目不是普通文件就不删，目录本身永远不碰', async () => {
+    const unlink = vi.fn(async () => {})
+    for (const kind of ['symlink', 'dir']) {
+      const fs = {
+        unlink,
+        lstat: async () => ({
+          isSymbolicLink: () => kind === 'symlink',
+          isDirectory: () => kind === 'dir',
+          isFile: () => false
+        })
+      }
+      expect(await removeDispatchPromptFile(FILE, { fs })).toBe(false)
+    }
+    expect(unlink).not.toHaveBeenCalled()
+
+    const missing = {
+      unlink: vi.fn(async () => {}),
+      lstat: async () => {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      }
+    }
+    expect(await removeDispatchPromptFile(FILE, { fs: missing })).toBe(false)
+    expect(missing.unlink).not.toHaveBeenCalled()
+  })
+
+  it.skipIf(!CAN_SYMLINK)('真实 fs：预建符号链接指向别处时写不进去，链接与目标原样保留', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fleet-dispatch-'))
+    const dir = join(root, FLEET_DISPATCH_DIR_NAME)
+    const file = fleetDispatchPromptPath('T-8', root)
+    const victim = join(root, 'victim.txt')
+    try {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      await symlink(victim, file)
+      await expect(writeDispatchPromptFile(file, '正文')).rejects.toThrow()
+      await expect(readFile(victim, 'utf8')).rejects.toThrow() // 目标从未被创建/写入
+      expect((await lstat(file)).isSymbolicLink()).toBe(true) // 别人的链接不是我们的文件，不删
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(!CAN_SYMLINK)('真实 fs：派发目录被预建成链接时拒写，链接指向的目录里不多出文件', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fleet-dispatch-'))
+    const elsewhere = join(root, 'elsewhere')
+    const file = fleetDispatchPromptPath('T-8', root)
+    try {
+      await mkdir(elsewhere, { recursive: true, mode: 0o700 })
+      await symlink(elsewhere, join(root, FLEET_DISPATCH_DIR_NAME), 'dir')
+      await expect(writeDispatchPromptFile(file, '正文')).rejects.toThrow()
+      // 链接指向的目录里什么都没多出来：正文没有顺着目录链接落到别人的树里。
+      expect(await readdir(elsewhere)).toEqual([])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('真实 fs 往返：目录建出来就是私有的（POSIX），删除只清自己的文件、目录留着', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'fleet-dispatch-'))
+    const file = fleetDispatchPromptPath('T-8', root)
+    try {
+      await writeDispatchPromptFile(file, '正文一')
+      const dirStat = await lstat(file.slice(0, file.lastIndexOf('/')))
+      expect(dirStat.isDirectory()).toBe(true)
+      if (POSIX_MODE) expect(dirStat.mode & 0o077).toBe(0)
+      // 同一路径的第二轮派发（续跑/再答复）仍能走文件通道，正文不进命令行。
+      await writeDispatchPromptFile(file, '正文二')
+      expect(await readFile(file, 'utf8')).toBe('正文二')
+      expect(await removeDispatchPromptFile(file)).toBe(true)
+      await expect(readFile(file)).rejects.toThrow()
+      expect((await lstat(file.slice(0, file.lastIndexOf('/')))).isDirectory()).toBe(true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+/**
  * WP3.2（真机 T-37 的修法）：收尾指令在**插件自己组 prompt 的地方**注入，agent.prompt.before
  * 钩子只作兜底。三条验收：① 送出去的文本带标记且原文完整作前缀；② 任务行（= 库里的 tasks.prompt）
  * 一个字都不动；③ 幂等 + 32KB 尺寸护栏 + 续跑通道（answer/inject）不追加。
@@ -2204,6 +2484,63 @@ describe('无头事件轮询 pollEvents（terminal.read → 解析，状态跨 p
     const batches = await runnerBoom.pollEvents()
     expect(batches).toEqual([
       { taskId: 'T-12', events: [expect.objectContaining({ kind: 'result', numTurns: 2 })] }
+    ])
+  })
+
+  /**
+   * 5.3（CodeRabbit 5020704421）：terminal.read 每轮从尾部重读整个窗口，上一轮留在 state.pending
+   * 的半行属于**上一次**快照。不清零就会「旧半行 + 新完整行」拼成非法 JSON，整条事件被拖没——
+   * 与 pollTaskEvents 的 D24 处理同一条不变量。
+   */
+  it('5.3 上一轮的折行残片不串进本轮重读（两次 tail 重读结果稳定）', async () => {
+    const line = (text) =>
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text }] } })
+    const first = line('甲')
+    const second = line('乙')
+    const cut = Math.floor(second.length / 2)
+    const host = fakeHost()
+    let tick = 0
+    host.terminal.read = vi.fn(async () => ({
+      lines: tick === 0 ? [first, second.slice(0, cut)] : [first, second],
+      truncated: false
+    }))
+    const store = storeWithTasks({
+      rows: [{ id: 'T-8', agentKind: 'qoder-cli', status: 'running' }],
+      eventsByTask: { 'T-8': [{ kind: 'launched', payload: { runId: 'w8', paneKey: 't8' }, at: 'x' }] }
+    })
+    const runner = createOrcaRunner(host, { store })
+
+    const round1 = await runner.pollEvents()
+    expect(round1).toEqual([
+      { taskId: 'T-8', events: [expect.objectContaining({ kind: 'assistant', text: '甲' })] }
+    ])
+    tick = 1
+    const round2 = await runner.pollEvents()
+    // 残片若不清零：pending(半个乙) + 甲 → 非法，pending + 乙 → 仍非法，这一轮就什么都出不来。
+    expect(round2).toEqual([
+      { taskId: 'T-8', events: [expect.objectContaining({ kind: 'assistant', text: '乙' })] }
+    ])
+    // 再重读同一窗口（第三次）也不该把「乙」再吐一遍——去重窗口跨轮仍有效。
+    expect(await runner.pollEvents()).toEqual([])
+  })
+
+  it('5.3 单次 read 内部的折行重建保留：拆成两行的同一条 JSON 仍解析为一条事件', async () => {
+    const payload = JSON.stringify({
+      type: 'result',
+      is_error: false,
+      num_turns: 3,
+      session_id: 'sess-fold'
+    })
+    const cut = Math.floor(payload.length / 2)
+    const host = fakeHost()
+    host.terminal.read = vi.fn(async () => ({ lines: [payload.slice(0, cut), payload.slice(cut)] }))
+    const store = storeWithTasks({
+      rows: [{ id: 'T-8', agentKind: 'qoder-cli', status: 'running' }],
+      eventsByTask: { 'T-8': [{ kind: 'launched', payload: { runId: 'w8', paneKey: 't8' }, at: 'x' }] }
+    })
+    const batches = await createOrcaRunner(host, { store }).pollEvents()
+    expect(batches).toEqual([
+      { taskId: 'T-8', events: [expect.objectContaining({ kind: 'result', numTurns: 3 })] }
     ])
   })
 })
@@ -3625,6 +3962,204 @@ describe('createOrcaRunner.pollUsage（F-303 TUI token 采集）', () => {
     const runner = createOrcaRunner(host, { store })
     expect(await runner.pollUsage()).toEqual([{ taskId: 'T-1', tokens: 9 }])
     expect(calls[0].method).toBe('agent.listSessions')
+  })
+
+  /**
+   * 5.4（CodeRabbit 5020688318）：原先只取最近一条 launched 的 runId，同一任务早期 workspace 的
+   * 会话 token 会从求和里消失（换 worktree 的续跑轮 = 把上一轮的账丢掉）。现在按时间线里**全部**
+   * launched 的 workspace 逐个采集后求和，并按 sessionId 去重防同会话跨 workspace 双计。
+   */
+  it('5.4 旧 workspace 的会话仍计入：两条 launched = 两次 listSessions，求和覆盖两轮', async () => {
+    const host = fakeHost()
+    host.agent.listSessions = vi.fn(async ({ workspaceId }) => ({
+      sessions: [
+        { sessionId: `s-${workspaceId}`, workspaceId, totalTokens: workspaceId === 'w-old' ? 100 : 25 },
+        { sessionId: 'foreign', workspaceId: 'w-fore', totalTokens: 9999 }
+      ],
+      truncated: false
+    }))
+    const store = fakeStore(
+      {
+        'T-9': [
+          { kind: 'launched', payload: { runId: 'w-old', paneKey: 'p1' } },
+          { kind: 'transition', payload: {} },
+          { kind: 'launched', payload: { runId: 'w-new', paneKey: 'p2' } }
+        ]
+      },
+      [{ id: 'T-9', status: 'running', agentKind: 'qoder' }]
+    )
+    const runner = createOrcaRunner(host, { store })
+    expect(await runner.pollUsage()).toEqual([{ taskId: 'T-9', tokens: 125 }])
+    expect(host.agent.listSessions.mock.calls.map((call) => call[0].workspaceId)).toEqual([
+      'w-old',
+      'w-new'
+    ])
+  })
+
+  it('5.4 同一 workspace 多次续跑只查一次；payload 记 workspaceId 键（旧形状）也认', async () => {
+    const host = fakeHost()
+    host.agent.listSessions = vi.fn(async ({ workspaceId }) => ({
+      sessions: [{ sessionId: 's1', workspaceId, totalTokens: 40 }],
+      truncated: false
+    }))
+    const store = fakeStore(
+      {
+        'T-9': [
+          { kind: 'launched', payload: { runId: 'w1', paneKey: 'p1' } },
+          { kind: 'launched', payload: { workspaceId: 'w1', paneKey: 'p2' } },
+          { kind: 'launched', payload: { runId: 'w1', paneKey: 'p3' } }
+        ]
+      },
+      [{ id: 'T-9', status: 'wait_review', agentKind: 'qoder' }]
+    )
+    expect(await createOrcaRunner(host, { store }).pollUsage()).toEqual([
+      { taskId: 'T-9', tokens: 40 }
+    ])
+    expect(host.agent.listSessions).toHaveBeenCalledTimes(1)
+  })
+
+  it('5.4 同一 sessionId 跨 workspace 只计一次（双计会让水位线虚高，这条通道只允许漏记）', async () => {
+    const host = fakeHost()
+    host.agent.listSessions = vi.fn(async ({ workspaceId }) => ({
+      sessions:
+        workspaceId === 'w-old'
+          ? [
+              { sessionId: 'shared', workspaceId: 'w-old', totalTokens: 100 },
+              { sessionId: 'only-old', workspaceId: 'w-old', totalTokens: 10 }
+            ]
+          : [
+              // 同一条会话在两个 workspace 的历史页里都出现（宿主按 hostId 列，不按 workspace 过滤干净）
+              { sessionId: 'shared', workspaceId: 'w-new', totalTokens: 100 },
+              { sessionId: 'only-new', workspaceId: 'w-new', totalTokens: 30 }
+            ],
+      truncated: false
+    }))
+    const store = fakeStore(
+      {
+        'T-9': [
+          { kind: 'launched', payload: { runId: 'w-old' } },
+          { kind: 'launched', payload: { runId: 'w-new' } }
+        ]
+      },
+      [{ id: 'T-9', status: 'running', agentKind: 'qoder' }]
+    )
+    expect(await createOrcaRunner(host, { store }).pollUsage()).toEqual([
+      { taskId: 'T-9', tokens: 140 }
+    ])
+  })
+
+  it('5.4 换 worktree 重跑后的增量入账：旧基线不重复计、观测变小不倒扣', async () => {
+    const host = fakeHost()
+    let known = { 'w-old': 100, 'w-new': 0 }
+    host.agent.listSessions = vi.fn(async ({ workspaceId }) => ({
+      sessions: [{ sessionId: `s-${workspaceId}`, workspaceId, totalTokens: known[workspaceId] }],
+      truncated: false
+    }))
+    const store = fakeStore(
+      {
+        'T-9': [
+          { kind: 'launched', payload: { runId: 'w-old' } },
+          { kind: 'launched', payload: { runId: 'w-new' } }
+        ]
+      },
+      [{ id: 'T-9', status: 'running', agentKind: 'qoder' }]
+    )
+    const runner = createOrcaRunner(host, { store })
+
+    // 第一轮（新 workspace 还没产出）：观测 100，与旧基线 100 对齐 → 不再入账。
+    expect(await runner.pollUsage()).toEqual([{ taskId: 'T-9', tokens: 100 }])
+    expect(computeUsageCredit(100, 100)).toBe(0)
+    // 新 workspace 跑了 25：观测 125 → 只补 25（旧的那 100 早已入账，不会重复）。
+    known = { 'w-old': 100, 'w-new': 25 }
+    expect(await runner.pollUsage()).toEqual([{ taskId: 'T-9', tokens: 125 }])
+    expect(computeUsageCredit(125, 100)).toBe(25)
+    // 历史被裁剪 / 宿主暂时查不到某个 workspace：观测值变小也只停一轮，绝不倒扣。
+    known = { 'w-old': 100, 'w-new': 10 }
+    expect(computeUsageCredit((await runner.pollUsage())[0].tokens, 125)).toBe(0)
+  })
+
+  it('5.4 任务任一 workspace 查失败 → 整个任务这轮跳过（不发半个求和），其它任务照常', async () => {
+    const host = fakeHost()
+    host.agent.listSessions = vi.fn(async ({ workspaceId }) => {
+      if (workspaceId === 'w-bad') throw new Error('host call 瞬态失败')
+      return { sessions: [{ sessionId: `s-${workspaceId}`, workspaceId, totalTokens: 60 }], truncated: false }
+    })
+    const store = fakeStore(
+      {
+        'T-half': [
+          { kind: 'launched', payload: { runId: 'w-ok' } },
+          { kind: 'launched', payload: { runId: 'w-bad' } }
+        ],
+        'T-good': [{ kind: 'launched', payload: { runId: 'w-ok2' } }]
+      },
+      [
+        { id: 'T-half', status: 'running', agentKind: 'qoder' },
+        { id: 'T-good', status: 'running', agentKind: 'qoder' }
+      ]
+    )
+    expect(await createOrcaRunner(host, { store }).pollUsage()).toEqual([
+      { taskId: 'T-good', tokens: 60 }
+    ])
+  })
+
+  it('5.4 时间线读不到（store 抖动）→ 跳过该任务而不是抛穿整批', async () => {
+    const host = fakeHost()
+    host.agent.listSessions = vi.fn(async ({ workspaceId }) => ({
+      sessions: [{ sessionId: 's', workspaceId, totalTokens: 5 }],
+      truncated: false
+    }))
+    const store = {
+      async listTasks() {
+        return [
+          { id: 'T-boom', status: 'running', agentKind: 'qoder' },
+          { id: 'T-ok', status: 'running', agentKind: 'qoder' }
+        ]
+      },
+      async listEvents(taskId) {
+        if (taskId === 'T-boom') throw new Error('SQLITE_BUSY')
+        return [{ kind: 'launched', payload: { runId: 'w-ok' } }]
+      }
+    }
+    expect(await createOrcaRunner(host, { store }).pollUsage()).toEqual([
+      { taskId: 'T-ok', tokens: 5 }
+    ])
+  })
+})
+
+describe('5.4 collectLaunchedWorkspaceIds（时间线里全部 launched 的 workspace）', () => {
+  it('多条 launched 的 runId 全收（重复去重、保时间线顺序）', () => {
+    expect(
+      collectLaunchedWorkspaceIds([
+        { kind: 'launched', payload: { runId: 'w1' } },
+        { kind: 'transition', payload: { runId: 'ignored' } },
+        { kind: 'launched', payload: { runId: 'w2' } },
+        { kind: 'launched', payload: { runId: 'w1' } }
+      ])
+    ).toEqual(['w1', 'w2'])
+  })
+
+  it('runId 之外还认 workspaceId 键（调用方写的旧形状），同一行两个键都收', () => {
+    expect(
+      collectLaunchedWorkspaceIds([
+        { kind: 'launched', payload: { workspaceId: 'w-a' } },
+        { kind: 'launched', payload: { runId: 'w-b', workspaceId: 'w-c' } }
+      ])
+    ).toEqual(['w-a', 'w-b', 'w-c'])
+  })
+
+  it('脏形状一律不产 id：缺 payload/空串/非字符串/非数组/别的 kind', () => {
+    expect(collectLaunchedWorkspaceIds(undefined)).toEqual([])
+    expect(collectLaunchedWorkspaceIds({})).toEqual([])
+    expect(
+      collectLaunchedWorkspaceIds([
+        { kind: 'launched' },
+        { kind: 'launched', payload: null },
+        { kind: 'launched', payload: { runId: '' } },
+        { kind: 'launched', payload: { runId: 42 } },
+        { kind: 'launched', payload: { workspaceId: '   ' } },
+        { kind: 'headless_result', payload: { runId: 'w9' } }
+      ])
+    ).toEqual([])
   })
 })
 

@@ -87,8 +87,13 @@ export function statusPulse(snapshot) {
 /**
  * 告警计数（口径同 mini-projection headerBadge：needs_you lane = pending_approval/paused，
  * review lane = wait_review）。两者皆 0 → 不告警。
+ *
+ * PRD §2.2：这里必须同时产出**常态 tooltip**。宿主门禁事故（statusHostIssue）把 tooltip 写成
+ * 「重新批准插件」之后，恢复帧若不带 tooltip，`statusBar.update` 只覆盖它发的那些字段，宿主会把
+ * 事故文案留在告警项上——用户恢复后悬停仍看到「重新批准」。
  * @param {object|null|undefined} snapshot
- * @returns {{ alert: number, review: number, text: string, tone: string }}
+ * @returns {{ alert: number, review: number, needs: number, text: string, tone: string,
+ *   tooltip: string }}
  */
 export function statusAlert(snapshot) {
   const tasks = Array.isArray(snapshot?.tasks) ? snapshot.tasks : []
@@ -100,9 +105,18 @@ export function statusAlert(snapshot) {
     review,
     needs,
     text: clamp(`⚠ 待审 ${review} · 需你 ${needs}`),
-    tone: 'warning'
+    tone: 'warning',
+    tooltip: clampTooltip(
+      `舰队有 ${alert} 个任务在等你：待审 ${review} 个（等你评审放行），需要你处理 ${needs} 个` +
+        '（等你批准、答复或接管）。点开舰队面板或作战地图处理。'
+    )
   }
 }
+
+/** 告警项隐藏态的常态 tooltip：隐藏同样要覆盖掉事故期写下的「重新批准」文案（PRD §2.2）。 */
+export const STATUS_BAR_ALERT_IDLE_TOOLTIP = clampTooltip(
+  '舰队当前没有需要你处理的任务：没有等待评审，也没有等待你批准、答复或接管的项。'
+)
 
 /**
  * 宿主门禁事故的告警升级（observer 投影的 snapshot.hostIssue → 「需要你处理」级别）。
@@ -135,6 +149,8 @@ export function statusHostIssue(snapshot) {
  * 一次快照对应的两条 patch（纯函数，测试钉死形状）。
  * 告警项优先级：宿主门禁事故（danger，带 tooltip）> 任务待审/需你（warning）> 隐藏。
  * hostIssue 字段整体缺省即「事故已恢复」，告警项自动回到任务口径（或隐藏），不会留一条永久红色。
+ * PRD §2.2：恢复后的两条 patch 都**显式带 tooltip**——宿主 update 是增量覆盖，不带字段就保留旧值，
+ * 事故期写下的「重新批准插件」文案会在恢复后继续挂着。
  * @param {object|null|undefined} snapshot
  * @returns {Array<{ id: string, patch: object }>}
  */
@@ -154,8 +170,19 @@ export function statusBarPatches(snapshot) {
           patch: { visible: true, text: host.text, tone: host.tone, tooltip: host.tooltip }
         }
       : warn.alert > 0
-        ? { id: STATUS_BAR_ITEMS.alert, patch: { visible: true, text: warn.text, tone: warn.tone } }
-        : { id: STATUS_BAR_ITEMS.alert, patch: { visible: false } }
+        ? {
+            id: STATUS_BAR_ITEMS.alert,
+            patch: {
+              visible: true,
+              text: warn.text,
+              tone: warn.tone,
+              tooltip: warn.tooltip
+            }
+          }
+        : {
+            id: STATUS_BAR_ITEMS.alert,
+            patch: { visible: false, tooltip: STATUS_BAR_ALERT_IDLE_TOOLTIP }
+          }
   ]
 }
 

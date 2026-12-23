@@ -7,7 +7,7 @@
  * - 任何失败（worktree 不存在 / base 缺失 / base 以 `-` 开头或含空白 / git 非零退出 / 超时 /
  *   git 不在 PATH）都返回 null，绝不抛错——快照组装不能被 git 打崩。
  * - 空输出（base..HEAD 无差异）也归一为 null：编辑器对 null 与空串同样留白。
- * - runGit 可注入（测试桩不真跑 git）；生产默认实现超时 5s、超时 kill 进程。
+ * - runGit 可注入（测试桩不真跑 git）；生产默认实现超时 5s、超时用 SIGKILL 终止进程后 reject。
  * - PRD §4 隔离：这里是「worker 直连 workspace 文件系统」的三处之一，受 `allowLocalDirectGit`
  *   开关管（见 direct-git-policy.mjs）。关掉时返回 directGitNotice() 的一行短文案，不是 null——
  *   返回 null 会被 observer 当「算失败」静默留白，看板看不出是被关掉的。代价：非 null 会被
@@ -49,7 +49,8 @@ function spawnGit(args, { cwd, timeoutMs }) {
       if (settled) return
       settled = true
       try {
-        child.kill('kill')
+        // 'kill' 不是 Node 支持的信号名（实测无效，进程活到自然退出）；超时必须是真终止。
+        child.kill('SIGKILL')
       } catch {
         /* 进程可能已退出 */
       }

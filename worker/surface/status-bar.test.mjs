@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  STATUS_BAR_ALERT_IDLE_TOOLTIP,
   STATUS_BAR_ITEMS,
   STATUS_BAR_TEXT_MAX,
   STATUS_BAR_TOOLTIP_MAX,
@@ -26,10 +27,16 @@ const MANIFEST = JSON.parse(
 const task = (id, status, lane) => ({ id, title: `任务 ${id}`, status, lane })
 
 describe('statusBarPatches（纯函数）', () => {
-  it('空快照 → 名额 0/0 + 告警项隐藏', () => {
+  it('空快照 → 名额 0/0 + 告警项隐藏（隐藏也带常态 tooltip，PRD §2.2）', () => {
     expect(statusBarPatches({ revision: 1, tasks: [], projects: [] })).toEqual([
       { id: 'fleet-running', patch: { text: '运行中 0 / 名额 0', tone: 'neutral' } },
-      { id: 'fleet-alert', patch: { visible: false } }
+      {
+        id: 'fleet-alert',
+        patch: {
+          visible: false,
+          tooltip: '舰队当前没有需要你处理的任务：没有等待评审，也没有等待你批准、答复或接管的项。'
+        }
+      }
     ])
   })
 
@@ -76,7 +83,15 @@ describe('statusBarPatches（纯函数）', () => {
     }
     expect(statusAlert(snapshot)).toMatchObject({ alert: 3, review: 2, needs: 1 })
     const [running, alert] = statusBarPatches(snapshot)
-    expect(alert.patch).toEqual({ visible: true, text: '⚠ 待审 2 · 需你 1', tone: 'warning' })
+    // PRD §2.2：常态 tooltip 必须逐字钉住（含计数），且不得带任何宿主授权口径。
+    expect(alert.patch).toEqual({
+      visible: true,
+      text: '⚠ 待审 2 · 需你 1',
+      tone: 'warning',
+      tooltip:
+        '舰队有 3 个任务在等你：待审 2 个（等你评审放行），需要你处理 1 个（等你批准、答复或接管）。点开舰队面板或作战地图处理。'
+    })
+    expect([...alert.patch.tooltip].length).toBeLessThanOrEqual(STATUS_BAR_TOOLTIP_MAX)
     expect(running.patch.tone).toBe('accent')
   })
 
@@ -142,10 +157,16 @@ describe('宿主门禁告警（statusHostIssue / hostIssue 优先级，真机缺
   it('恢复（字段缺省）后回到任务口径：不是留一条永久红色', () => {
     const [, during] = statusBarPatches(snapshot)
     const [, after] = statusBarPatches({ ...snapshot, hostIssue: undefined })
-    expect(after.patch).toEqual({ visible: true, text: '⚠ 待审 1 · 需你 1', tone: 'warning' })
+    expect(after.patch).toEqual({
+      visible: true,
+      text: '⚠ 待审 1 · 需你 1',
+      tone: 'warning',
+      tooltip:
+        '舰队有 2 个任务在等你：待审 1 个（等你评审放行），需要你处理 1 个（等你批准、答复或接管）。点开舰队面板或作战地图处理。'
+    })
     expect(after.patch).not.toEqual(during.patch)
     const [, clean] = statusBarPatches({ revision: 10, tasks: [], projects: [] })
-    expect(clean.patch).toEqual({ visible: false })
+    expect(clean.patch).toEqual({ visible: false, tooltip: STATUS_BAR_ALERT_IDLE_TOOLTIP })
   })
 
   it('sync 层：事故帧发 danger patch，恢复帧发回收 patch，各恰好一次（同帧重复被去重）', async () => {
@@ -165,7 +186,8 @@ describe('宿主门禁告警（statusHostIssue / hostIssue 优先级，真机缺
       id: 'fleet-alert',
       visible: true,
       text: '⚠ 待审 1 · 需你 1',
-      tone: 'warning'
+      tone: 'warning',
+      tooltip: statusAlert({ ...snapshot, hostIssue: undefined }).tooltip
     })
   })
 
@@ -184,6 +206,70 @@ describe('宿主门禁告警（statusHostIssue / hostIssue 优先级，真机缺
     reject = false
     const sent = await bar.sync({ ...snapshot, revision: 2 })
     expect(sent.map((entry) => entry.id)).toEqual(['fleet-running', 'fleet-alert'])
+  })
+})
+
+// PRD §2.2：statusBar.update 是**增量覆盖**——patch 没带的字段宿主保留原值。事故期把告警项的
+// tooltip 写成「重新批准插件」后，恢复帧必须显式带常态 tooltip，否则事故文案一直挂着。
+// 下面按「宿主侧合并」的口径对拍：把每次 update 的 params 叠到同一个 item 上，再读最终 tooltip。
+describe('恢复后不留「重新批准插件」提示（PRD §2.2）', () => {
+  const hostIssueSnapshot = {
+    revision: 1,
+    tasks: [task('T-1', 'wait_review', 'review')],
+    projects: [{ id: 'a', name: 'A', active: 1, limit: 3 }],
+    hostIssue: { code: 'consent_required', message: 'plugin is not enabled with current consent' }
+  }
+  const withoutId = ({ id, ...rest }) => rest
+
+  /** 模拟宿主的状态栏项：逐帧合并 patch，返回最终落定的 tooltip。 */
+  async function replay(frames) {
+    const call = vi.fn(async (_method, params) => ({ ok: true }))
+    const bar = createStatusBarSync({ call })
+    const item = {}
+    for (const snapshot of frames) {
+      await bar.sync(snapshot)
+    }
+    for (const [, params] of call.mock.calls) {
+      if (params.id === STATUS_BAR_ITEMS.alert) Object.assign(item, withoutId(params))
+    }
+    return item
+  }
+
+  it('host→warn：回到普通任务告警时 tooltip 被改写，不再提重新批准/放行命令', async () => {
+    const item = await replay([
+      hostIssueSnapshot,
+      { ...hostIssueSnapshot, revision: 2, hostIssue: undefined }
+    ])
+    expect(item.visible).toBe(true)
+    expect(item.tone).toBe('warning')
+    expect(item.tooltip).toBe(statusAlert({ tasks: hostIssueSnapshot.tasks }).tooltip)
+    for (const stale of ['重新批准', '需你处理：', 'orca plugin enable', '--approve', '授权']) {
+      expect(item.tooltip).not.toContain(stale)
+    }
+  })
+
+  it('host→none：告警收回（隐藏）时同样显式覆盖 tooltip，且不提宿主授权', async () => {
+    const item = await replay([
+      hostIssueSnapshot,
+      { revision: 2, tasks: [], projects: [], hostIssue: undefined }
+    ])
+    expect(item.visible).toBe(false)
+    expect(item.tooltip).toBe(STATUS_BAR_ALERT_IDLE_TOOLTIP)
+    for (const stale of ['重新批准', '需你处理：', 'orca plugin enable', '--approve', '授权']) {
+      expect(item.tooltip).not.toContain(stale)
+    }
+  })
+
+  it('revert 检测：恢复帧一旦漏掉 tooltip 字段，宿主的事故文案就会活下来', async () => {
+    const during = statusBarPatches(hostIssueSnapshot)[1].patch
+    expect(during.tooltip).toContain('重新批准')
+    for (const frame of [
+      { ...hostIssueSnapshot, revision: 2, hostIssue: undefined }, // warn 分支
+      { revision: 2, tasks: [], projects: [], hostIssue: undefined } // 隐藏分支
+    ]) {
+      const patch = statusBarPatches(frame)[1].patch
+      expect('tooltip' in patch).toBe(true)
+    }
   })
 })
 
@@ -221,7 +307,8 @@ describe('createStatusBarSync（host.call 注入）', () => {
       id: 'fleet-alert',
       visible: true,
       text: '⚠ 待审 1 · 需你 0',
-      tone: 'warning'
+      tone: 'warning',
+      tooltip: statusAlert({ tasks: [task('T-2', 'wait_review', 'review')] }).tooltip
     })
   })
 

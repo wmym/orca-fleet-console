@@ -530,10 +530,14 @@ describe('链路对拍：observer 轮询 consent_required → 状态栏 danger +
     const recovered = posted[posted.length - 1]
     expect('hostIssue' in recovered).toBe(false)
     await Promise.all([bar.sync(recovered), notifier.check(recovered)])
-    expect(calls.filter((entry) => entry.id === 'fleet-alert').at(-1)).toEqual({
+    // PRD §2.2：收回告警的帧也带常态 tooltip，宿主持久的事故文案必须被覆盖掉。
+    const lastAlert = calls.filter((entry) => entry.id === 'fleet-alert').at(-1)
+    expect(lastAlert).toEqual({
       id: 'fleet-alert',
-      visible: false
+      visible: false,
+      tooltip: expect.any(String)
     })
+    expect(lastAlert.tooltip).not.toContain('重新批准')
     expect(notify).toHaveBeenCalledTimes(1)
     expect(store.__audits.filter((entry) => entry.kind === 'observer.host_denied')).toHaveLength(1)
     expect(store.__audits.filter((entry) => entry.kind === 'observer.host_recovered')).toHaveLength(

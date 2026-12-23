@@ -994,13 +994,14 @@ export function createSurfaceCommands({
     if (listed.unknown > 0) parts.push(`${listed.unknown} 条无法核实`)
     const ledger = parts.join('、')
     if (listed.count === 0) {
-      const tally = ledger === '' ? '没有待回收的 worktree。' : `${ledger}——盘上没有待回收的目录。`
-      return {
-        ok: true,
-        command: FLEET_COMMANDS.cleanup,
-        message: tally,
-        path: null
-      }
+      // PRD §2.1：unknown = stat 读不到（EACCES/EPERM…），路径可能仍在盘上，一条没核实就不许给确认性结论。
+      const tally =
+        listed.unknown > 0
+          ? `未确认到可回收的 worktree（${ledger}）——仍有 ${listed.unknown} 条路径无法核实，无法断定它们不在盘上，请人工核验后再回收。`
+          : ledger === ''
+            ? '没有待回收的 worktree。'
+            : `${ledger}——盘上没有待回收的目录。`
+      return { ok: true, command: FLEET_COMMANDS.cleanup, message: tally, path: null }
     }
     return {
       ok: true,

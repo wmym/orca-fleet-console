@@ -1,5 +1,5 @@
 // worker/host/git-diff.mjs 单测（F-401/F-402 + D39 脏改动）：execFile 全 mock，不真跑 git。
-// 覆盖：单页/多页切分（UTF-8 字节预算、单行超预算独占一页）、页码夹回与非法页码、
+// 覆盖：单页/多页切分（UTF-8 字节预算、超长单行行内切块 PRD §2.3）、页码夹回与非法页码、
 // base/worktree 校验（缺 base 明确报错、不做 HEAD~1 证据采集）、git 失败 → { error } 不抛、
 // 分页数防御上限、空 diff、allowLocalDirectGit 闸门（关掉拒绝、开/读失败行为不变）、
 // D39：脏改动计数（parsePorcelainStatus 三类计数、--no-optional-locks、读到 0 与读不到的三态）。
@@ -109,14 +109,25 @@ describe('getDiff 正常路径', () => {
     expect((await diff.getDiff(task(), { page: 2, pageSize: 8 })).patch).toBe('ab')
   })
 
-  it('单行超过页预算：独占一页（无法按行内切），不丢内容', async () => {
+  it('单行超过页预算：按 pageSize 内切块后顺序入页，不丢内容（PRD §2.3）', async () => {
+    // pageSize=4 → 块预算 = pageSize-1 = 3B（留 1B 给换行）：'abcdefgh' 切成 abc/def/gh，
+    // 每页仍是「一块 + 换行 ≤ 4B」，旧的「一行多大页就多大」在这里必须是 4 页而不是 2 页。
     const execFile = mockExecFile({ stdout: 'abcdefgh\nx\n' })
     const diff = createGitDiff({ execFile })
     const out = await diff.getDiff(task(), { pageSize: 4 })
-    expect(out.pages).toBe(2)
-    expect(out.lines).toBe(2)
-    expect(out.patch).toBe('abcdefgh')
-    expect((await diff.getDiff(task(), { page: 2, pageSize: 4 })).patch).toBe('x')
+    expect(out.pages).toBe(4)
+    expect(out.lines).toBe(2) // 行数仍是 diff 的真实行数，切块只是分页手段
+    expect(out.patch).toBe('abc')
+    expect((await diff.getDiff(task(), { page: 2, pageSize: 4 })).patch).toBe('def')
+    expect((await diff.getDiff(task(), { page: 3, pageSize: 4 })).patch).toBe('gh')
+    expect((await diff.getDiff(task(), { page: 4, pageSize: 4 })).patch).toBe('x')
+    // 内容一个不丢、顺序不乱：把所有页拼起来去掉行分隔后逐字等于原输出去掉行分隔
+    //（块边界在页里以换行呈现，这是「页内可分块」必然的代价，行数仍按 diff 真实行数报）。
+    const flat = (text) => text.replace(/\n/g, '')
+    const joined = await Promise.all(
+      [1, 2, 3, 4].map((page) => diff.getDiff(task(), { page, pageSize: 4 }))
+    )
+    expect(flat(joined.map((entry) => entry.patch).join('\n'))).toBe(flat('abcdefgh\nx'))
   })
 
   it('空 diff（无差异）：pages=1、lines=0、patch 空串', async () => {

@@ -1,6 +1,7 @@
 // worker/host/git-diffstat.mjs 单测：node:child_process 整体 mock（绝不真跑 git），覆盖
-// spawnGit 的 --shortstat 口径（trim / 空输出与失败都归 null / 非零退出带 stderr）与
-// allowLocalDirectGit 闸门：关掉要返回可见的拒绝文案（不是 null 的静默留白）且不碰 spawn。
+// spawnGit 的 --shortstat 口径（trim / 空输出与失败都归 null / 非零退出带 stderr）、
+// 超时用 SIGKILL 真终止子进程（PRD §2.4）与 allowLocalDirectGit 闸门：关掉要返回可见的拒绝文案
+// （不是 null 的静默留白）且不碰 spawn。
 
 import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -26,6 +27,15 @@ function fakeChild({ stdout = '', stderr = '', code = 0, emitError = null } = {}
     if (emitError) child.emit('error', emitError)
     else child.emit('close', code)
   }, 0)
+  return child
+}
+
+/** 挂起版假子进程：自己不会吐数据也不会 close，只等超时路径去 kill（PRD §2.4）。 */
+function hangingChild() {
+  const child = new EventEmitter()
+  child.stdout = new EventEmitter()
+  child.stderr = new EventEmitter()
+  child.kill = vi.fn(() => true)
   return child
 }
 
@@ -95,6 +105,40 @@ describe('spawnGit 默认执行器', () => {
     expect(() => createGitDiffStat({ timeoutMs: 0 })).toThrow(TypeError)
     expect(() => createGitDiffStat({ directGit: {} })).toThrow(TypeError)
     expect(DEFAULT_GIT_DIFF_STAT_TIMEOUT_MS).toBe(5000)
+  })
+
+  // PRD §2.4：旧代码 `child.kill('kill')` 在 Node 里直接抛 ERR_UNKNOWN_SIGNAL（被 try 吞掉），
+  // 于是「超时」只 reject 了 promise，git 进程照跑到底——快照组装被一个后台孤儿进程拖着。
+  it('超时：用受支持的 SIGKILL 终止子进程，执行器 reject 后归一为 null', async () => {
+    let child = null
+    spawnSpy.mockImplementation(() => {
+      child = hangingChild()
+      return child
+    })
+    const text = await createGitDiffStat({ timeoutMs: 25 })({ worktreePath: WT, base: 'main' })
+    expect(text).toBeNull()
+    expect(child.kill).toHaveBeenCalledTimes(1)
+    expect(child.kill.mock.calls[0][0]).toBe('SIGKILL')
+  })
+
+  it('子进程按时退出 → 定时器已清，超时后不再补 kill', async () => {
+    let child = null
+    spawnSpy.mockImplementation(() => {
+      child = hangingChild()
+      setTimeout(() => {
+        // 数据与 close 都在监听器装好之后吐（spawnGit 是 spawn 返回后才 on('data')）。
+        child.stdout.emit('data', '1 file changed\n')
+        child.emit('close', 0)
+      }, 0)
+      return child
+    })
+    expect(await createGitDiffStat({ timeoutMs: 50 })({ worktreePath: WT, base: 'main' })).toBe(
+      '1 file changed'
+    )
+    expect(child.kill).not.toHaveBeenCalled()
+    // 旧实现里这条 wait 会等到超时点，验证 clearTimeout 真的把定时器撤了（否则超时后补一刀 kill）。
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    expect(child.kill).not.toHaveBeenCalled()
   })
 })
 

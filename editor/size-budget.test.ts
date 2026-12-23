@@ -41,10 +41,10 @@ const LINE_BUDGETS: Record<string, number> = {
   // 按落库实测向上取整到 50（实测 24 行），远严于源文件默认档 400——取整依据同 pr-map-keys.mjs 那格。
   'shared/fleet-wrap-up.mjs': 50,
   'worker/handlers/draft-task.mjs': 650,
-  'worker/hooks/fleet-hooks.mjs': 800, // F-742 §2.2 两常量搬出后实测 773，向上取整到 50 仍是 800（持平，不是松绑）
-  'worker/hooks/fleet-hooks.test.mjs': 1200,
-  // G6.6 的跨轮闸门回归测试（六条）加在这里。评审侧点名登记：实测 897 向上取整到 50 = 900。
-  'worker/host/change-summary.test.mjs': 900,
+  'worker/hooks/fleet-hooks.mjs': 900, // G7（PRD §7）护栏修复后实测 867，评审侧点名向上取整到 50 = 900
+  'worker/hooks/fleet-hooks.test.mjs': 1550, // G7 回归用例后实测 1501，评审侧点名向上取整到 50 = 1550
+  // G6.6 的跨轮闸门回归测试（六条）加在这里；G6 复核后实测 903，评审侧点名上调 900→950。
+  'worker/host/change-summary.test.mjs': 950,
   // F-739 第 1 轮：deps-shell 这对格子是新建的（recycle.mjs 只剩 15 行余量，link-safe 收尾器全搬进来）。
   // 按落库态实测向上取整到 50，仍严于默认档。
   'worker/host/deps-shell.mjs': 300, // 实测 261（oxfmt 落库态）；F-741 §2.1 开缝后 277，评审侧补那一笔 oxfmt 后实测 276，额度未动
@@ -60,8 +60,8 @@ const LINE_BUDGETS: Record<string, number> = {
   // 都比默认档严，留着当闸而不是当纪念碑。
   'worker/host/orca-host.mjs': 350, // 实测 350
   'worker/host/orca-host.test.mjs': 450, // 实测 450
-  'worker/host/orca-runner.mjs': 2850, // F-735 目录级转录探针 + growing 否决闸（预授权 2750→2850）；F-746 否决改看整窗口后实测 2849（额度持平）
-  'worker/host/orca-runner.test.mjs': 4180, // F-735 探针/否决用例（预授权 4000→4150）；F-746 窗口否决用例后实测 4161，向上取整到 20
+  'worker/host/orca-runner.mjs': 3000, // G5（PRD §5）修复后实测 3000，评审侧点名上调 2850→3000
+  'worker/host/orca-runner.test.mjs': 4750, // G5 回归用例后实测 4715，评审侧点名上调 4180→4750
   // F-738 新建格：拒绝面（文案表 + 错误类）搬出后的落点，按落库实测向上取整到 50（实测 80）。
   'worker/host/pr-map-errors.mjs': 100,
   // F-740 §3 新建格：构造闸 + 九站点 face + 断环结构断言 + 再导出同一性（8 条）。按落库实测向上取整到
@@ -95,12 +95,12 @@ const LINE_BUDGETS: Record<string, number> = {
   // G6.3 配置通道 / G6.4 事件归属 / G6.5 内存 store 时间戳三组回归加在这里。
   // 评审侧点名登记：实测 3388 向上取整到 50 = 3400。
   'worker/observer/main-wiring.test.mjs': 3400,
-  'worker/observer/observer.mjs': 1650,
-  'worker/observer/observer.test.mjs': 3100,
-  'worker/scheduler/fleet-scheduler.mjs': 2100, // F-735 探针格落 audit/迁移 detail（实测 2089，额度未动）
-  'worker/scheduler/fleet-scheduler.test.mjs': 4350, // F-735 归因取证用例（评审侧预授权 4300→4350）；实测 4320
-  'worker/store/fleet-store.mjs': 1600,
-  'worker/store/fleet-store.test.mjs': 2050,
+  'worker/observer/observer.mjs': 1700, // G7 修复后实测 1665，评审侧点名上调 1650→1700
+  'worker/observer/observer.test.mjs': 3300, // G7 回归用例后实测 3292，评审侧点名上调 3100→3300
+  'worker/scheduler/fleet-scheduler.mjs': 2300, // G8（PRD §8）修复后实测 2295，评审侧点名上调 2100→2300
+  'worker/scheduler/fleet-scheduler.test.mjs': 4900, // G8 回归用例后实测 4875，评审侧点名上调 4350→4900
+  'worker/store/fleet-store.mjs': 1650, // G8 修复后实测 1627，评审侧点名上调 1600→1650
+  'worker/store/fleet-store.test.mjs': 2200, // G8 回归用例后实测 2162，评审侧点名上调 2050→2200
   'worker/surface/commands.mjs': 1100, // F-736 newTask 键表导出自 CREATE_TASK_PARAM_KEYS（实测 1091，额度未动）
   'worker/surface/commands.test.mjs': 1450, // F-736 §3.5/3.6 用例（评审侧预授权 1400→1500，按实测取整到 50）；实测 1435
   'worker/surface/notifications.mjs': 450,

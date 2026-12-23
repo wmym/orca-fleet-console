@@ -31,9 +31,13 @@ type TokenWriteReceiptView = {
   keyText: string
 }
 
-/** fleet.clearGithubToken 的清除回执（只取无内容字段）。 */
+/**
+ * fleet.clearGithubToken 的清除回执（只取无内容字段）。
+ * `absent_prior_unknown` = 事后确证本机已经没有这条键、但清除前是否存在没有证据；
+ * 它与 `noop`（两头都确证：本来就没有）是两回事，展示文案不许互相冒充。
+ */
 type TokenClearReceiptView = {
-  outcome: 'cleared' | 'noop' | 'unconfirmed' | 'unknown'
+  outcome: 'cleared' | 'noop' | 'absent_prior_unknown' | 'unconfirmed' | 'unknown'
   label: string
   ok: boolean
   detailText: string

@@ -851,11 +851,14 @@ describe('E1 清除回执（fleet.clearGithubToken → 看板文案）', () => {
     expect(view.detailText).toContain('幂等成功')
   })
 
-  it('老契约只有 cleared:false（没给解剖字段）同样走幂等，不退成未知', () => {
-    expect(tokenClearReceipt({ ok: true, key: 'github_token', cleared: false })).toMatchObject({
-      outcome: 'noop',
-      ok: true
-    })
+  /**
+   * §9.1 改的就是这一格的口径：`cleared:false` 单独一条既可能是「本来就没有」也可能是「删了但
+   * 没回读到」，老实现拿它当幂等证据，等于替用户宣称这台机器上从来没有过这条凭据。
+   */
+  it('老契约只有 cleared:false（没给解剖字段）不再虚报幂等', () => {
+    const view = tokenClearReceipt({ ok: true, key: 'github_token', cleared: false })
+    expect(view).toMatchObject({ outcome: 'unknown', ok: false, label: '清除结果未知' })
+    expect(view.detailText).not.toContain('本来就没有')
   })
 
   it('键本来在、事后没确认没了 = 未确认：绝不借用 cleared:false 说成成功', () => {

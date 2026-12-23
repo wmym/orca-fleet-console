@@ -1002,10 +1002,14 @@ export function tokenWriteReceipt(result) {
   }
 }
 
-/** 清除回执的四种口径 → 一句话标签。`noop`（幂等）与 `unconfirmed` 绝不能共用「已清除」。 */
+/**
+ * 清除回执的五种口径 → 一句话标签。`noop`（幂等）与 `unconfirmed` 绝不能共用「已清除」，
+ * `noop` 与 `absent_prior_unknown` 也不能共用「本来就没有」——后者只证明了**现在**没有。
+ */
 export const TOKEN_CLEAR_LABELS = {
   cleared: '已清除',
   noop: '无需清除',
+  absent_prior_unknown: '已确认不存在',
   unconfirmed: '未确认清除',
   unknown: '清除结果未知'
 }
@@ -1014,12 +1018,17 @@ export const TOKEN_CLEAR_LABELS = {
  * fleet.clearGithubToken 的返回体 → 清除回执（只取无内容字段）。
  *
  * 只看 `cleared` 一个布尔会把两种完全不同的 false 混成一种：键本来就不存在（幂等成功）与
- * 删了但回读还在（没清掉）。worker 给了解剖字段就按证据强度判，一个证据都没给时才退回
- * 老契约口径（`{ ok, key, cleared, protection }` 里 false 即幂等）。
+ * 删了但回读还在（没清掉）。worker 给了解剖字段就按证据强度判。
+ *
+ * **一个证据都没给时不许退回「老契约里 false 即幂等」**：`{ cleared:false }` 既可能是「本来就没有」，
+ * 也可能是「删了但没回读到」，拿它报 noop 等于替用户宣称这台机器上从来没有过这条凭据。所以
+ * `noop` 必须同时握有「事前确证没有」与「事后确证没了」两条证据；只有事后那条（`confirmedAbsent:true`
+ * 而事前未知）时，能给的最强结论是**当前已不存在、先前状态未知**（`absent_prior_unknown`）——
+ * 终点是干净的，但没说破「也许刚才真删掉了一条键」。
  *
  * @param {unknown} result
- * @returns {{ outcome: 'cleared'|'noop'|'unconfirmed'|'unknown', label: string, ok: boolean,
- *             detailText: string, protectionText: string, keyText: string }}
+ * @returns {{ outcome: 'cleared'|'noop'|'absent_prior_unknown'|'unconfirmed'|'unknown', label: string,
+ *             ok: boolean, detailText: string, protectionText: string, keyText: string }}
  */
 export function tokenClearReceipt(result) {
   const raw = result !== null && typeof result === 'object' ? result : {}
@@ -1039,12 +1048,15 @@ export function tokenClearReceipt(result) {
         : undefined
 
   let outcome
-  if (cleared === true || (presentBefore === true && confirmedAbsent === true)) outcome = 'cleared'
-  // 事后回读还在，或键本来在却没能确认它没了：这是「没清掉」，不许借 cleared:false 报成幂等成功。
+  // 事后回读还在 = 无论 worker 自报什么都算「没清掉」，不许拿 cleared:true 盖过这条硬证据。
+  if (cleared === true && confirmedAbsent !== false) outcome = 'cleared'
+  else if (presentBefore === true && confirmedAbsent === true) outcome = 'cleared'
+  // 事前确证在、事后没能确证没了：这是「没清掉」，不许借 cleared:false 报成幂等成功。
   else if (confirmedAbsent === false || presentBefore === true) outcome = 'unconfirmed'
-  else if (confirmedAbsent === true) outcome = 'noop'
-  else if (presentBefore === null || confirmedAbsent === null) outcome = 'unknown'
-  else if (cleared === false) outcome = 'noop'
+  // 幂等要说「本来就没有」，得两头都确证：事前没有 + 事后确认没了。
+  else if (presentBefore === false && confirmedAbsent === true) outcome = 'noop'
+  // 只确证了「现在没了」：终点干净，但先前有没有这条键无从谈起，不能冒充幂等。
+  else if (confirmedAbsent === true) outcome = 'absent_prior_unknown'
   else outcome = 'unknown'
 
   const protection =
@@ -1055,17 +1067,25 @@ export function tokenClearReceipt(result) {
   const setAtCleared = raw.setAtCleared === true
   // 时刻与 token 要同生共死：worker 没清掉 setAt 时状态面会读成「未配置 + 三天前写入」，得说明白。
   const setAtNote = hadSetAt && !setAtCleared ? ' · 但写入时刻没清掉' : ''
+  // 事前那条「确证没有」的证据不能因为事后没读到就被抹掉，否则 unknown 会说谎说什么都没判出来。
+  const priorNote =
+    outcome === 'unknown' && presentBefore === false
+      ? '（清除前确认没有这条键，只是事后没能再确认一次）'
+      : ''
   const detail = {
     cleared: `宿主删掉了这条键${setAtNote}`,
     noop: `本机本来就没有这条键，重复清除是幂等成功${setAtNote}`,
+    absent_prior_unknown:
+      `已确认本机当前没有这条键，但无法确认清除前是否存在（可能删掉了已有键，也可能本来就没有）${setAtNote}`,
     unconfirmed: `删除请求没报错，但没能确认这条键真的没了${setAtNote}`,
-    unknown: `宿主读取失败，无法判定这条键在不在${setAtNote}`
+    unknown: `宿主读取失败，无法判定这条键在不在${setAtNote}${priorNote}`
   }[outcome]
 
   return {
     outcome,
     label: TOKEN_CLEAR_LABELS[outcome],
-    ok: outcome === 'cleared' || outcome === 'noop',
+    // absent_prior_unknown 也算 ok：要达到的终点（本机不留这条键）已被确证，只是来历说不清。
+    ok: outcome === 'cleared' || outcome === 'noop' || outcome === 'absent_prior_unknown',
     detailText: detail,
     protectionText: protection ?? '未知',
     keyText: typeof raw.key === 'string' ? raw.key : ''

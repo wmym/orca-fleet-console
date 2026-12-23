@@ -41,9 +41,15 @@ import {
   type TreeCanvasHandle,
   type TreeCanvasOptions
 } from './board-tree-dom-types'
-import { computeLayout, el, svgEl } from './board-tree-dom-layout'
+import { bucketActiveCount, computeLayout, drawableTree, el, svgEl } from './board-tree-dom-layout'
+import {
+  buildEdges,
+  buildProjectCard,
+  buildRootCard,
+  buildTaskPill,
+  hasChildren
+} from './board-tree-dom-nodes'
 import { mountHostSessionBand } from './board-host-sessions'
-import { buildEdges, buildProjectCard, buildRootCard, buildTaskPill } from './board-tree-dom-nodes'
 import { TREE_STYLES_BASE } from './board-tree-dom-styles'
 import { TREE_STYLES_TASK } from './board-tree-dom-styles-task'
 import { bindTrace } from './board-tree-dom-trace'
@@ -136,12 +142,9 @@ export function mountTreeDom(
     // F-724 第 2 轮：顶部只读带跟着快照重绘，与 showDone / 折叠都无关（它不是任务节点）。
     refreshHostSessions(snap)
 
-    // Q4：done 默认不上图，只影响画出来的节点；projTree 的计数一字不动。
-    const drawn: FleetSnapshot = showDone
-      ? snap
-      : { ...snap, tasks: snap.tasks.filter((t) => t.status !== 'done') }
-
-    const layout = computeLayout(drawn, projTree, collapsed)
+    // §9.5：布局与渲染只吃投影（筛选后的项目桶 + 归一化祖先 + visible/context 节点），
+    // Q4 的 done 开关在这之上再收一层，projTree 的计数一字不动。
+    const layout = computeLayout(drawableTree(projTree, showDone), collapsed)
     const {
       worldW,
       worldH,
@@ -151,26 +154,24 @@ export function mountTreeDom(
       taskCenters,
       subCenters,
       openProjectId,
-      openTaskId
+      openTaskId,
+      positions,
+      projects,
+      projectNodes,
+      subNodes
     } = layout
-    const projects = drawn.projects
-    const tasks = drawn.tasks
-    const openProject = projects.find((p) => p.id === openProjectId)
-    const projectTasks = openProject
-      ? tasks.filter((t) => t.projectId === openProject.id && !t.parentTaskId)
-      : []
-    const openTask = projectTasks.find((t) => t.id === openTaskId)
-    const subtasks = openTask ? tasks.filter((t) => t.parentTaskId === openTask.id) : []
 
-    const inFlightCount = tasks.filter((t) => t.status !== 'done').length
-    const rootCard = buildRootCard(`${projects.length} 项目 · ${inFlightCount} 条在飞`)
+    // 根卡念的是未过滤总量（完整 snapshot）：切项目 / 搜索都不该让它跳数，命中数在 tree-summary。
+    const inFlightCount = snap.tasks.filter((t) => t.status !== 'done').length
+    const rootCard = buildRootCard(`${snap.projects.length} 项目 · ${inFlightCount} 条在飞`)
     rootCard.style.left = `${rootCx - ROOT_W / 2 + shift}px`
     rootCard.style.top = `${Y_ROOT}px`
     nodesLayer.appendChild(rootCard)
 
     projects.forEach((p, i) => {
-      const activeCount = tasks.filter((t) => t.projectId === p.id && t.status !== 'done').length
-      const meta = `${activeCount} 条在飞 · 名额 ${p.activeIncludingQueued ?? p.active}/${p.limit}`
+      const source = snap.projects.find((sp) => sp.id === p.id)
+      const quota = source?.activeIncludingQueued ?? source?.active ?? p.active
+      const meta = `${bucketActiveCount(p)} 条在飞 · 名额 ${quota ?? '—'}/${p.limit ?? '—'}`
       const card = buildProjectCard({ id: p.id, name: p.name, meta }, p.id === openProjectId, i)
       card.style.left = `${projCenters[i] - PROJ_W / 2 + shift}px`
       card.style.top = `${Y_PROJ}px`
@@ -180,21 +181,23 @@ export function mountTreeDom(
       nodesLayer.appendChild(card)
     })
 
-    projectTasks.forEach((t, i) => {
-      const pill = buildTaskPill(t, t.id === openTaskId, false, callbacks)
+    projectNodes.forEach((t, i) => {
+      const expandable = hasChildren(t)
+      const pill = buildTaskPill(t, t.id === openTaskId, false, callbacks, expandable)
       pill.style.left = `${taskCenters[i] - TASK_W / 2 + shift}px`
       pill.style.top = `${Y_TASK}px`
       if (callbacks.onNodeClick) {
         pill.addEventListener('click', () => callbacks.onNodeClick!(t.id))
       }
-      if (callbacks.onToggleCollapse && subtasks.length > 0) {
+      // §9.6：折叠判据看**被点击这条**自己有没有子，不再是当前展开任务的那一批。
+      if (callbacks.onToggleCollapse && expandable) {
         pill.addEventListener('dblclick', () => callbacks.onToggleCollapse!('task', t.id))
       }
       nodesLayer.appendChild(pill)
     })
 
-    subtasks.forEach((s, i) => {
-      const pill = buildTaskPill(s, false, false, callbacks)
+    subNodes.forEach((s, i) => {
+      const pill = buildTaskPill(s, false, false, callbacks, false)
       pill.style.left = `${subCenters[i] - TASK_W / 2 + shift}px`
       pill.style.top = `${Y_SUB}px`
       if (callbacks.onNodeClick) {
@@ -203,7 +206,7 @@ export function mountTreeDom(
       nodesLayer.appendChild(pill)
     })
 
-    const edges = buildEdges(layout, drawn, projTree)
+    const edges = buildEdges(layout, snap, projTree)
     edgesLayer.setAttribute('width', String(worldW))
     edgesLayer.setAttribute('height', String(worldH))
     edges.forEach((e, i) => {
@@ -216,20 +219,18 @@ export function mountTreeDom(
       }
     })
 
-    const depEdge = edges.find((e) => e.kind === 'dep')
-    if (depEdge) {
-      const depToId = depEdge.ids.split(',').pop()!
-      const depTo = projectTasks.find((t) => t.id === depToId)
-      if (depTo) {
-        const depToCx = taskCenters[projectTasks.indexOf(depTo)] + shift
-        edgesLayer.appendChild(
-          svgEl('path', {
-            d: `M ${depToCx - 3.5} ${Y_TASK + TASK_H + 7} L ${depToCx} ${Y_TASK + TASK_H + 1} L ${depToCx + 3.5} ${Y_TASK + TASK_H + 7} Z`,
-            fill: '#f97316'
-          })
-        )
-      }
-    }
+    // §9.7：箭头落点由 Edge.depTo 这条显式字段定位（多依赖边各画各的），不再从 ids 拆字符串猜终点。
+    edges.forEach((e) => {
+      const to = e.kind === 'dep' && e.depTo ? positions.get(e.depTo) : undefined
+      if (!to) return
+      const bottom = to.row === 'task' ? Y_TASK + TASK_H : Y_SUB + TASK_H
+      edgesLayer.appendChild(
+        svgEl('path', {
+          d: `M ${to.cx - 3.5} ${bottom + 7} L ${to.cx} ${bottom + 1} L ${to.cx + 3.5} ${bottom + 7} Z`,
+          fill: '#f97316'
+        })
+      )
+    })
 
     const allNodes = nodesLayer.querySelectorAll('[data-project-id], [data-task-id]')
     bindTrace(
@@ -238,25 +239,26 @@ export function mountTreeDom(
         edges: edgesLayer.querySelectorAll('path'),
         rides: ridesLayer.querySelectorAll('.ride')
       },
-      tasks
+      [...projectNodes, ...subNodes]
     )
 
     // 键盘导航（F-721 无障碍）
+    const drawnNodes = [...projectNodes, ...subNodes]
     allNodes.forEach((node) => {
       node.setAttribute('role', 'treeitem')
       const taskId = node.getAttribute('data-task-id')
       const projectId = node.getAttribute('data-project-id')
-      const task = taskId ? tasks.find((t) => t.id === taskId) : undefined
-      const project = projectId ? projects.find((p) => p.id === projectId) : undefined
-      if (task) {
-        node.setAttribute('aria-label', `${task.id} ${task.title}`)
-      } else if (project) {
-        node.setAttribute('aria-label', project.name)
-      }
+      const pill = taskId === null ? undefined : drawnNodes.find((t) => t.id === taskId)
+      const bucket = projectId === null ? undefined : projects.find((p) => p.id === projectId)
+      if (pill) node.setAttribute('aria-label', `${pill.id} ${pill.title}`)
+      else if (bucket) node.setAttribute('aria-label', bucket.name)
       node.addEventListener('keydown', (e: Event) => {
         const ke = e as KeyboardEvent
+        // §9.8：只代劳节点自己拿到的键盘事件；子按钮上的 Enter / Space 归子按钮，
+        // 否则聚焦「取消」按回车会顺手把抽屉也点开。
+        if (ke.target !== node) return
         if (ke.key === 'Enter' || ke.key === ' ') {
-          e.preventDefault()
+          ke.preventDefault()
           node.dispatchEvent(new MouseEvent('click', { bubbles: true }))
         }
       })

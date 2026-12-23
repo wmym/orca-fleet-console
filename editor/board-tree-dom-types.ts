@@ -1,3 +1,6 @@
+// 动作形状与泳道卡同源：卡片侧 cardActionsFor 返回的就是 CardActionSpec，画布直接吃同一份。
+import type { CardActionSpec } from './board-card-actions'
+
 // ── 布局常量（世界坐标，缩放前）──
 
 export const ROOT_W = 200
@@ -31,6 +34,17 @@ export const STATUS_COLORS = {
 
 // ── 类型声明（与 Canvas 版同名，board.tsx 只改 import 路径）──
 
+/** dependencyView 的返回体（board-projection.mjs），projectTree 已挂到每个节点的 dep 上。 */
+export type DependencyView = {
+  ids: string[]
+  total: number
+  satisfied: number
+  blocked: { id: string; status: string | null }[]
+  ok: boolean
+  rows: { id: string; status: string | null; label: string; satisfied: boolean }[]
+  badge: string
+}
+
 export type FleetTaskView = {
   id: string
   title: string
@@ -46,6 +60,63 @@ export type FleetTaskView = {
   branch?: string
   worktreePath?: string
 }
+
+/**
+ * projectTree 投影出来的节点：在 TaskView 之上多了血缘（lineage / claimedParentId / depth）、
+ * 命中与可见性（matched / visible / context）、归一化后的 children，以及 dep 这份依赖读数。
+ * 画布的布局与渲染只吃这一层（§9.5），不再自己从 snapshot 过滤。
+ */
+export type ProjectTreeNode = FleetTaskView & {
+  lineage?: string
+  lineageNote?: string
+  claimedParentId?: string | null
+  depth?: number
+  children?: ProjectTreeNode[]
+  matched?: boolean
+  visible?: boolean
+  context?: boolean
+  dep?: DependencyView
+}
+
+/** 投影里的一个项目桶（含合成桶：未归项目 / 快照里没声明的 projectId）。 */
+export type TreeProjectBucket = {
+  id: string
+  name: string
+  known?: boolean
+  limit?: number | null
+  active?: number | null
+  total?: number
+  matchedCount?: number
+  roots: ProjectTreeNode[]
+}
+
+/** 投影的 dependsOn 边（呈现层，不做门控）；跨项目与快照外上游都在里面。 */
+export type TreeDependencyEdge = {
+  from: string
+  to: string
+  fromProject?: string
+  toProject?: string | null
+  status?: string | null
+  satisfied?: boolean
+}
+
+export type ProjectTree = {
+  view?: string
+  projects: TreeProjectBucket[]
+  projectOptions?: TreeProjectBucket[]
+  nodesById?: Map<string, ProjectTreeNode>
+  edges: TreeDependencyEdge[]
+  anomalies?: unknown[]
+  counts: { all: number } & Record<string, unknown>
+  nodeCount?: number
+  visibleCount: number
+  contextCount: number
+  selectedProjectId?: string
+  revision?: number
+}
+
+/** 动作按钮与泳道卡同源（§9.2）：字段全取 CardActionSpec，画布不再自造一套形状。 */
+export type TreeCanvasActionSpec = CardActionSpec
 
 /** F-724 第 2 轮：快照 hostSessions 的单行（与 shared/fleet-protocol.mjs 的 @typedef 同形）。 */
 export type HostSessionItem = {
@@ -70,15 +141,6 @@ export type FleetSnapshot = {
   tasks: FleetTaskView[]
   hostSessions?: HostSessions
 }
-
-export type ProjectTree = {
-  visibleCount: number
-  counts: { all: number }
-  contextCount: number
-  edges: { from: string; to: string; kind: string }[]
-}
-
-export type TreeCanvasActionSpec = { id: string; label: string; tone: string }
 
 export type TreeCanvasNode = {
   id: string

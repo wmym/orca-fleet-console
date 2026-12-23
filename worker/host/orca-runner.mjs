@@ -79,7 +79,7 @@ import {
   AGENT_SESSION_LIST_LIMIT,
   RUNNER_USAGE_UNSUPPORTED,
   TUI_USAGE_STATUSES,
-  sumWorkspaceSessionTokens
+  sumWorkspacesSessionTokens
 } from './usage.mjs'
 import { DEP_CHANNEL_AUDIT_KIND, ensureWorktreeDependencyChannel } from './worktree-deps.mjs'
 
@@ -448,27 +448,139 @@ export function dispatchPointerText(promptFile) {
 }
 
 /**
+ * 派发目录的权限位：只有当前用户能读写进（组/其他一律为 0）。
+ * 5.1：路径是可预测的（调度器与收口侧都按 taskId 反推同一个路径做清理），所以防线不能放在
+ * 「猜不到」上，只能放在「即便猜到了也写不进去」上——目录私有 + 文件独占创建。
+ */
+const DISPATCH_DIR_MODE = 0o700
+const DISPATCH_FILE_MODE = 0o600
+/** 「组或其他用户有任何权限」的掩码。仅在 POSIX 判：Windows 的 st.mode 恒是 0o40777/0o41111，拿它做安全判定只会误拒。 */
+const DISPATCH_DIR_GROUP_WORLD_BITS = 0o077
+/** 注入端口没有该原语时（调度器的内存 fs 只有 mkdir/writeFile/unlink）跳过这一项，不改变调用方契约。 */
+const hasPort = (fs, name) => typeof fs?.[name] === 'function'
+
+/**
+ * 提示词文件所在目录必须是「只有本用户能往里放东西」的私有目录。
+ * `mkdir(recursive)` 对已存在的条目一律静默通过——攻击者预建 `<tmpdir>/fleet-dispatch`
+ * （真目录，或指向别处的链接）就能把每个任务的正文落到别人的树里。因此建完必须 lstat 核验：
+ * 链接、非目录、属主不是自己、组/其他有位，四种都拒写（调用方按写失败退回内联）。
+ * 已知边界（如实记录）：Windows 的 junction 在 lstat 眼里是普通目录（reparse point 不走
+ * isSymbolicLink），位掩码在 Windows 上也没有意义；那条攻击面要求临时目录对别人可写，而 Windows
+ * 默认的 os.tmpdir() 是用户私有的（能往里放东西 = 已经是这个账号），文件那一侧仍有 `wx` 兜住。
+ * @param {string} dir 正斜杠目录路径
+ * @param {{ mkdir?: Function, lstat?: Function }} fs
+ */
+async function ensurePrivateDispatchDir(dir, fs) {
+  if (hasPort(fs, 'mkdir')) {
+    try {
+      await fs.mkdir(dir, { recursive: true, mode: DISPATCH_DIR_MODE })
+    } catch (cause) {
+      // EEXIST = 条目已在（正是下面要核验的那一种）；其余错误如实上抛。
+      if (cause?.code !== 'EEXIST') throw cause
+    }
+  }
+  if (!hasPort(fs, 'lstat')) return
+  let stat
+  try {
+    stat = await fs.lstat(dir)
+  } catch (cause) {
+    throw new Error(`runner.dispatchPrompt: 无法核验派发目录 ${dir}（${cause?.message ?? cause}）`)
+  }
+  if (stat?.isSymbolicLink?.() === true) {
+    throw new Error(`runner.dispatchPrompt: 派发目录 ${dir} 是符号链接，拒绝写入以免跟随到别处`)
+  }
+  if (stat?.isDirectory?.() !== true) {
+    throw new Error(`runner.dispatchPrompt: 派发目录 ${dir} 不是目录，拒绝写入`)
+  }
+  if (typeof process.getuid !== 'function') return
+  if (typeof stat.uid === 'number' && stat.uid !== process.getuid()) {
+    throw new Error(`runner.dispatchPrompt: 派发目录 ${dir} 属主不是当前用户，拒绝写入`)
+  }
+  if (typeof stat.mode === 'number' && (stat.mode & DISPATCH_DIR_GROUP_WORLD_BITS) !== 0) {
+    throw new Error(`runner.dispatchPrompt: 派发目录 ${dir} 允许组/其他用户访问，拒绝写入`)
+  }
+}
+
+/**
+ * 独占写入：先 lstat 核验条目，再用 O_CREAT|O_EXCL 落盘。
+ * 核验必须在写**之前**：Windows 的 `wx` 对「指向不存在目标的悬空链接」是放行而不是 EEXIST
+ * （CreateFile CREATE_NEW 会沿链接把目标建出来），只靠标志在这类平台上等于没防。
+ * 三种已存在的情况，只有一种可以接替：
+ * - 同一任务上一轮派发留下的**普通文件**（收口才删，续跑/再答复期间它一直在）：删掉重写。
+ *   硬拒会把每一轮再派发打成「写文件失败 → 正文回命令行」，那正是 D22c 要消除的泄露面。
+ * - 链接 / 目录 / 其它：拒绝，绝不覆盖别人的条目，也不删别人放的链接（那不是插件的文件）。
+ * - 端口没有 lstat（调度器的内存 fs）：无从核验，EEXIST 就如实拒，不盲写第二枪。
+ * @param {string} filePath @param {string} text
+ * @param {{ writeFile: Function, lstat?: Function, unlink?: Function }} fs
+ */
+async function writePromptFileExclusively(filePath, text, fs) {
+  const options = { encoding: 'utf8', flag: 'wx', mode: DISPATCH_FILE_MODE }
+  if (hasPort(fs, 'lstat')) {
+    let stat = null
+    try {
+      stat = await fs.lstat(filePath)
+    } catch (cause) {
+      if (cause?.code !== 'ENOENT') {
+        throw new Error(
+          `runner.dispatchPrompt: 无法核验 ${filePath}（${cause?.message ?? cause}），拒绝写入`
+        )
+      }
+    }
+    if (stat !== null) {
+      if (stat.isFile?.() !== true) {
+        throw new Error(
+          `runner.dispatchPrompt: ${filePath} 已被占用（不是普通文件），拒绝写入以免跟随链接`
+        )
+      }
+      if (!hasPort(fs, 'unlink')) {
+        throw new Error(`runner.dispatchPrompt: ${filePath} 已存在且端口无法删除，拒绝覆盖`)
+      }
+      await fs.unlink(filePath)
+    }
+  }
+  try {
+    await fs.writeFile(filePath, text, options)
+  } catch (cause) {
+    if (cause?.code !== 'EEXIST') throw cause
+    throw new Error(
+      hasPort(fs, 'lstat')
+        ? `runner.dispatchPrompt: ${filePath} 在核验后被抢占（独占创建仍 EEXIST），拒绝跟随写入`
+        : `runner.dispatchPrompt: ${filePath} 已存在且端口无法核验归属，拒绝覆盖`
+    )
+  }
+}
+
+/**
  * 把最终提示词写入任务专属文件（UTF-8；fs.writeFile 内部 open/write/close，写完即关）。
- * 目录不存在时递归创建。写失败会抛错，由调用方决定是否退回内联引用（D22c 兜底）。
+ * 5.1：目录私有化核验 + `wx` 独占创建，已存在的链接/不可核验的条目一律拒写（抛错，
+ * 由调用方决定是否退回内联引用（D22c 兜底））。同一任务的上一轮普通文件会被替换（见
+ * writePromptFileExclusively），路径本身不变（调度器按 taskId 反推同一路径做清理）。
  * @param {string} filePath 正斜杠绝对路径
  * @param {string} text 最终提示词（含收尾指令）
- * @param {{ fs?: { mkdir: Function, writeFile: Function } }} [opts] 仅单测注入
+ * @param {{ fs?: { mkdir: Function, writeFile: Function, lstat?: Function, unlink?: Function } }} [opts] 仅单测注入
  * @returns {Promise<void>}
  */
 export async function writeDispatchPromptFile(filePath, text, { fs = nodeFsPromises } = {}) {
   const slash = filePath.lastIndexOf('/')
-  if (slash > 0) await fs.mkdir(filePath.slice(0, slash), { recursive: true })
-  await fs.writeFile(filePath, text, { encoding: 'utf8' })
+  if (slash > 0) await ensurePrivateDispatchDir(filePath.slice(0, slash), fs)
+  await writePromptFileExclusively(filePath, text, fs)
 }
 
 /**
  * 尽力删除任务提示词文件：不存在/删除失败一律吞掉并返回 false（终态收口绝不能因清理失败而中断）。
+ * 5.1：只动自己写过的那种文件——lstat 说是链接或目录就原样留着（unlink 虽然只删链接本身，
+ * 但那条链接不是插件建的，删它属于动别人的东西）。**永不**碰目录本身，别的任务的提示词文件也
+ * 不在这条路径上，清理范围就是这一个文件。
  * @param {string} filePath
- * @param {{ fs?: { unlink: Function } }} [opts]
+ * @param {{ fs?: { unlink: Function, lstat?: Function } }} [opts]
  * @returns {Promise<boolean>}
  */
 export async function removeDispatchPromptFile(filePath, { fs = nodeFsPromises } = {}) {
   try {
+    if (hasPort(fs, 'lstat')) {
+      const stat = await fs.lstat(filePath)
+      if (stat?.isFile?.() !== true) return false
+    }
     await fs.unlink(filePath)
     return true
   } catch {
@@ -1395,6 +1507,29 @@ export function collectLaunchedPaneKeys(events, { exclude = [] } = {}) {
     keys.push(key)
   }
   return keys
+}
+
+/**
+ * 5.4：从任务时间线收集「全部」launched 事件记过的 workspace id（无头是 runId，底座 A 的
+ * launched payload 同形；个别旧数据/调用方写 workspaceId 键，一并认）。同一 workspace 多次
+ * 续跑只算一次，保时间线顺序；纯空白按无 id 处理（免得为一个脏值白打一次 host call）。
+ * 与 collectLaunchedPaneKeys 同一口径：去重、保序。
+ * @param {Array<{ kind?: string, payload?: { runId?: unknown, workspaceId?: unknown }|null }>|null|undefined} events
+ * @returns {string[]}
+ */
+export function collectLaunchedWorkspaceIds(events) {
+  const seen = new Set()
+  const ids = []
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.kind !== 'launched') continue
+    for (const raw of [event?.payload?.runId, event?.payload?.workspaceId]) {
+      const id = typeof raw === 'string' ? raw.trim() : ''
+      if (id === '' || seen.has(id)) continue
+      seen.add(id)
+      ids.push(id)
+    }
+  }
+  return ids
 }
 
 /** B（D22）派发失败观察窗口：派发后这段时间内没有 agent 事件就检查终端尾部。 */
@@ -2354,14 +2489,19 @@ export function createOrcaRunner(
         agent: resolveAgentKind(task.agentKind),
         sessionId: payload.sessionId
       })
-      if (opts.answer && payload.paneKey) {
-        await host.terminal.sendText({
-          terminalId: payload.paneKey,
-          text: opts.answer,
-          enter: true
-        })
+      // 5.2：文本来源与目标终端都跟无头那条对齐。
+      // - 来源 `task.text ?? opts.answer`：调度器的 resumeClaimed 只带 task.text（答复正文 /
+      //   超时自动续跑的固定文本），底座 A 此前只认 opts.answer，于是答复与自动续跑文本都被
+      //   静默丢掉——会话接回来了却一个字没投，agent 在空会话上等输入。
+      // - 目标 `result.terminalId ?? payload.paneKey`：agent.resume 可能新开终端，往旧 pane
+      //   发文本就是发给一个已经没有会话的壳（返回的 paneKey 同源，否则下一轮 cancel/读还照旧键找）。
+      const pick = (v) => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null)
+      const text = pick(task.text) ?? pick(opts.answer)
+      const terminalId = pick(result?.terminalId) ?? pick(payload.paneKey)
+      if (text !== null && terminalId !== null) {
+        await host.terminal.sendText({ terminalId, text, enter: true })
       }
-      return { runId: payload.runId, paneKey: result.terminalId ?? payload.paneKey }
+      return { runId: payload.runId, paneKey: terminalId ?? payload.paneKey }
     },
 
     /**
@@ -2476,6 +2616,12 @@ export function createOrcaRunner(
         }
         readFailuresByTask.delete(row.id)
         const state = pollStateFor(row.id, payload.paneKey)
+        // 5.3：terminal.read 每次都从尾部重读整个窗口，上一轮留下的折行残片属于**上一次**的
+        // 快照——不清零就会「旧半行 + 新完整行」拼成非法 JSON，把整条事件拖没（同一形状已在
+        // pollTaskEvents 按 D24 处理）。单次 read 内部的折行重建不受影响：清空发生在解析前，
+        // 本轮行与行之间的折叠仍由 parseHeadlessTerminalLines 的 pending 完成。
+        state.pending = ''
+        state.pendingLines = 0
         const events = parseHeadlessTerminalLines(read?.lines, state)
         // D84：续跑轮的会话锚点核对（判据与摘除见 enforceSessionAnchor）。
         const guarded = enforceSessionAnchor(events, payload)
@@ -2785,11 +2931,17 @@ export function createOrcaRunner(
     /**
      * TUI 底座的 token 采集（F-303，调度器 tick 调；可选方法，fake runner 可不实现）。
      * 无头那条 result 通道对 TUI 不存在，token 数只在 orca 的 Agent Session History 里：
-     * 对 running / wait_review 的**非无头**任务，用时间线 'launched' 的 runId（= workspaceId）
-     * 调 `agent.listSessions`，把该 workspace 名下所有会话的 `totalTokens` 求和后返回。
+     * 对 running / wait_review 的**非无头**任务，用时间线**全部** 'launched' 记过的 workspace
+     * （5.4：原先只取最近一条的 runId，同一任务早期 workspace 的会话 token 会从求和里消失，
+     * 换过 worktree 的续跑轮等于把上一轮的账丢掉）逐个调 `agent.listSessions`，把命中这些
+     * workspace 的会话 `totalTokens` 求和（按 sessionId 去重，防同会话跨 workspace 双计）后返回。
      * 只读、不做差分入账——水位线在 store（`getUsage().tokens` 就是已入账值），归调度器算
      * （见 worker/host/usage.mjs 文件头的口径与取舍）。
-     * @returns {Promise<Array<{ taskId: string, tokens: number }>>} tokens 为该 workspace 的累计值
+     * **口径变宽后首轮天然多出一段观测值**：调度器的 `computeUsageCredit(观测 − 已入账)`
+     * 只把正向差额入账一次，旧已入账部分不会重复计、观测变小也不倒扣（对账就在这条差分里）。
+     * 每个 workspace 一次 host call（同一 workspace 多次续跑只查一次）：这条通道宁可漏记不可
+     * 虚高，不按「最近 N 个」截断，截断就是把旧 workspace 的账重新丢掉。
+     * @returns {Promise<Array<{ taskId: string, tokens: number }>>} tokens 为该任务全部 workspace 的累计值
      * @throws {RunnerUsageUnsupportedError} 宿主没有 agent.listSessions（旧宿主 / 未声明
      *   capability history:read）或 store 缺 listTasks：调用方按「这条通道不可用」处理，
      *   而不是瞬态失败重试。单个任务的读取失败（终端已关/历史裁剪/宿主瞬态错）只跳过该任务。
@@ -2818,24 +2970,28 @@ export function createOrcaRunner(
       const batches = []
       for (const row of Array.isArray(rows) ? rows : []) {
         if (!row?.id || isHeadlessAgentKind(row.agentKind)) continue // 无头走 result 通道。
-        let payload
+        let workspaceIds
         try {
-          payload = await lastLaunchPayload(row.id)
+          const events = await readTimeline(row.id)
+          if (events === null) continue // 时间线读不到（store 抖动）：下轮再采，水位线还在。
+          workspaceIds = collectLaunchedWorkspaceIds(events)
         } catch {
           continue
         }
-        const workspaceId =
-          typeof payload?.runId === 'string' && payload.runId !== '' ? payload.runId : null
-        if (workspaceId === null) continue // 没派发过 / launched 未落库：没有可反查的 workspace。
+        if (workspaceIds.length === 0) continue // 没派发过：没有可反查的 workspace。
         try {
-          const listed = await host.agent.listSessions({
-            workspaceId,
-            limit: AGENT_SESSION_LIST_LIMIT
-          })
-          const tokens = sumWorkspaceSessionTokens(listed?.sessions, workspaceId)
+          const sessions = []
+          for (const workspaceId of workspaceIds) {
+            const listed = await host.agent.listSessions({
+              workspaceId,
+              limit: AGENT_SESSION_LIST_LIMIT
+            })
+            if (Array.isArray(listed?.sessions)) sessions.push(...listed.sessions)
+          }
+          const tokens = sumWorkspacesSessionTokens(sessions, workspaceIds)
           if (tokens > 0) batches.push({ taskId: String(row.id), tokens })
         } catch {
-          continue // 瞬态失败（含 capability 被拒）留到下轮。
+          continue // 瞬态失败（含 capability 被拒）留到下轮：半个任务的求和比不更账更容易误读。
         }
       }
       return batches

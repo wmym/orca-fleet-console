@@ -11,7 +11,8 @@ import {
   RUNNER_USAGE_UNSUPPORTED,
   TUI_USAGE_STATUSES,
   computeUsageCredit,
-  sumWorkspaceSessionTokens
+  sumWorkspaceSessionTokens,
+  sumWorkspacesSessionTokens
 } from './usage.mjs'
 
 const session = (workspaceId, totalTokens, extra = {}) => ({
@@ -71,6 +72,78 @@ describe('sumWorkspaceSessionTokens', () => {
   it('sessions 不是数组（宿主返回残缺）→ 0', () => {
     expect(sumWorkspaceSessionTokens(undefined, 'w1')).toBe(0)
     expect(sumWorkspaceSessionTokens({ sessions: [] }, 'w1')).toBe(0)
+  })
+})
+
+/**
+ * 5.4（CodeRabbit 5020688318）：任务的 token 分散在**历次** launched 的多个 workspace 里
+ * （换 worktree 的续跑轮会留下新会话），求和必须按 workspace 集合算，且同一条会话不能被两个
+ * workspace 各计一次——这条通道的已知偏差只能是漏记，不能是虚高。
+ */
+describe('sumWorkspacesSessionTokens（多 workspace 求和 + 按 sessionId 去重）', () => {
+  it('集合命中的 workspace 全计，集合外与 null 的行都不计', () => {
+    expect(
+      sumWorkspacesSessionTokens(
+        [
+          session('w1', 100),
+          session('w2', 50),
+          session('w3', 9000),
+          session(null, 7000),
+          { workspaceId: '   ', totalTokens: 10 }
+        ],
+        ['w1', 'w2']
+      )
+    ).toBe(150)
+  })
+
+  it('同一 sessionId 跨 workspace 只计第一次（同会话双计会虚高水位线）', () => {
+    expect(
+      sumWorkspacesSessionTokens(
+        [
+          session('w1', 100, { sessionId: 'shared' }),
+          session('w2', 100, { sessionId: 'shared' }),
+          session('w2', 30)
+        ],
+        ['w1', 'w2']
+      )
+    ).toBe(130)
+  })
+
+  it('没有可用 sessionId 的行不去重（宿主残缺行逐行计），脏值仍按 0 计', () => {
+    expect(
+      sumWorkspacesSessionTokens(
+        [
+          { workspaceId: 'w1', totalTokens: 10 },
+          { workspaceId: 'w1', totalTokens: 20 },
+          { workspaceId: 'w2', sessionId: '', totalTokens: 5 },
+          { workspaceId: 'w2', sessionId: Number.NaN, totalTokens: '1200' },
+          { workspaceId: 'w2', totalTokens: Number.NaN },
+          null,
+          'nope'
+        ],
+        new Set(['w1', 'w2'])
+      )
+    ).toBe(35)
+  })
+
+  it('期望集合为空/脏（null、非数组、全空白 id）→ 0，一个 workspace 都不匹配', () => {
+    const rows = [session('w1', 100)]
+    expect(sumWorkspacesSessionTokens(rows, [])).toBe(0)
+    expect(sumWorkspacesSessionTokens(rows, null)).toBe(0)
+    expect(sumWorkspacesSessionTokens(rows, undefined)).toBe(0)
+    expect(sumWorkspacesSessionTokens(rows, ['', null, 42])).toBe(0)
+    expect(sumWorkspacesSessionTokens(rows, 'w1')).toBe(0)
+  })
+
+  it('sessions 非数组 → 0', () => {
+    expect(sumWorkspacesSessionTokens(undefined, ['w1'])).toBe(0)
+    expect(sumWorkspacesSessionTokens({ sessions: [] }, ['w1'])).toBe(0)
+  })
+
+  it('与单 workspace 版同口径（单 workspace 就是集合大小 1 的特例，两处不会分叉）', () => {
+    const rows = [session('w1', 100), session('w2', 900), session('w1', 50), session(null, 9)]
+    expect(sumWorkspacesSessionTokens(rows, ['w1'])).toBe(sumWorkspaceSessionTokens(rows, 'w1'))
+    expect(sumWorkspacesSessionTokens(rows, ['w1'])).toBe(150)
   })
 })
 

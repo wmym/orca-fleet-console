@@ -402,6 +402,26 @@ describe('F-304 纯函数：normalizeDenyScanText 与文本提取', () => {
     ).toBeNull()
   })
 
+  // 5020688180：换行既是空白又是段分隔符，判据顺序错了就会把两段并成一段，
+  // 于是「上一段软 reset + 下一段 echo」被判成 reset --hard。段边界必须先于空白生效。
+  it('换行/回车是段分隔符而不是空白：跨行两段各自独立判定', () => {
+    expect(normalizeDenyScanText('git reset --soft HEAD~1\necho --hard')).toBe(
+      'git reset --soft HEAD~1\necho --hard'
+    )
+    expect(verdict('git reset --soft HEAD~1\necho --hard')).toBe('continue')
+    expect(verdict('git push origin main\necho --force')).toBe('continue')
+    // \r 与 \r\n 同口径（宿主送来的命令文本常带 Windows 换行）
+    expect(verdict('git reset --soft HEAD~1\r\necho --hard')).toBe('continue')
+    expect(verdict('git reset --soft HEAD~1\recho --hard')).toBe('continue')
+    // 真·破坏性段自己成一行时照样拦
+    expect(verdict('echo ready\ngit reset --hard HEAD~1')).toBe('deny')
+    expect(verdict('git reset --hard\r\necho --soft')).toBe('deny')
+    // 与 ; 段等价：换行不该比 ; 更宽或更窄
+    expect(verdict('git reset --soft HEAD~1; echo --hard')).toBe(
+      verdict('git reset --soft HEAD~1\necho --hard')
+    )
+  })
+
   it('纯函数性质：无副作用、幂等（归一化再归一化不变）、空与非字符串入参返回空串', () => {
     const once = normalizeDenyScanText(toolCommandText({ command: 'git -c a=b push --force' }))
     expect(once).toBe('git push --force')
@@ -815,16 +835,49 @@ describe('F-302：agent.tool.before 回合上限（TUI 计数）', () => {
     }
   }
 
-  function storeWith({ maxTurns = 5, used = null, agentKind = 'claude-code' } = {}) {
+  /**
+   * 一条 tool_call 事件（store listEvents 契约形状：runId 在列上，不在 payload 里）。
+   * @param {string|null} runId @param {number} index
+   */
+  const toolCallRow = (runId, index) => ({
+    id: 100 + index,
+    taskId: 'T-8',
+    kind: 'tool_call',
+    payload: { tool: 'Bash' },
+    at: 'x',
+    runId
+  })
+  /** @param {string|null} runId @param {string} paneKey */
+  const launchedRow = (runId, paneKey) => ({
+    id: 1,
+    taskId: 'T-8',
+    kind: 'launched',
+    payload: { runId, paneKey, sessionId: 'sess-x' },
+    at: 'x',
+    runId
+  })
+  /** 一轮派发 = 一条 launched + 该 run 里已计的 n 条 tool_call。 */
+  const runRows = (runId, paneKey, n) => [
+    launchedRow(runId, paneKey),
+    ...Array.from({ length: n }, (_, i) => toolCallRow(runId, i))
+  ]
+
+  function storeWith({
+    maxTurns = 5,
+    used = null,
+    agentKind = 'claude-code',
+    events = null
+  } = {}) {
     return fakeStore({
       tasks: [{ ...TUI_TASK, maxTurns, agentKind }],
-      eventsByTask: { 'T-8': [launched('T-8', { runId: 'ws-8', paneKey: 'term-8' })] },
+      // 默认时间线：当前 run（ws-8 / term-8）里一条 tool_call 都没计过。
+      eventsByTask: { 'T-8': events ?? runRows('ws-8', 'term-8', 0) },
       usageByTask: used === null ? {} : { 'T-8': { turns: used, tokens: 10 } }
     })
   }
 
   it('未到顶：放行并 updateUsage(turns:1) 累计一次', async () => {
-    const store = storeWith({ maxTurns: 5, used: 2 })
+    const store = storeWith({ maxTurns: 5, used: 2, events: runRows('ws-8', 'term-8', 2) })
     const next = fakeNext()
     const result = await createFleetHookHandlers({ store })['agent.tool.before'](toolEvent(), next)
     expect(result.__pass).toBe(true)
@@ -832,8 +885,8 @@ describe('F-302：agent.tool.before 回合上限（TUI 计数）', () => {
     expect(store.calls.recordIntervention).toHaveLength(0)
   })
 
-  it('到顶（used >= maxTurns）：拒绝并转人工（needs_you + 审计），不再计数', async () => {
-    const store = storeWith({ maxTurns: 5, used: 5 })
+  it('到顶（当前 run 已计满）：拒绝并转人工（needs_you + 审计），不再计数', async () => {
+    const store = storeWith({ maxTurns: 5, used: 5, events: runRows('ws-8', 'term-8', 5) })
     const next = fakeNext()
     const result = await createFleetHookHandlers({ store })['agent.tool.before'](toolEvent(), next)
     expect(next).not.toHaveBeenCalled()
@@ -853,13 +906,17 @@ describe('F-302：agent.tool.before 回合上限（TUI 计数）', () => {
     ])
   })
 
-  it('边界：used = maxTurns-1 放行，used = maxTurns 拒绝；usage 缺失当 0', async () => {
-    const store = storeWith({ maxTurns: 3, used: 2 })
+  it('边界：当前 run 计到 maxTurns-1 放行，计到 maxTurns 拒绝', async () => {
+    const store = storeWith({
+      maxTurns: 3,
+      used: 3,
+      events: runRows('ws-8', 'term-8', 2)
+    })
     expect(
       (await createFleetHookHandlers({ store })['agent.tool.before'](toolEvent(), fakeNext()))
         .__pass
     ).toBe(true)
-    const store2 = storeWith({ maxTurns: 3, used: 3 })
+    const store2 = storeWith({ maxTurns: 3, used: 3, events: runRows('ws-8', 'term-8', 3) })
     const denied = await createFleetHookHandlers({ store: store2 })['agent.tool.before'](
       toolEvent(),
       fakeNext()
@@ -874,6 +931,103 @@ describe('F-302：agent.tool.before 回合上限（TUI 计数）', () => {
         )
       ).__pass
     ).toBe(true)
+  })
+
+  // 5020688210：runner-contract 写的是「每轮派发一份回合预算」，而 usage.turns 是任务生命周期累计。
+  // 用累计值判上限会让超时续跑后的第一轮、第一次工具调用就被拒（真机：续跑直接卡死在护栏上）。
+  it('续跑给新预算：历史累计已满但当前 run 计数 0 → 放行，且报表累计照加', async () => {
+    const store = storeWith({
+      maxTurns: 5,
+      used: 9,
+      events: [...runRows('ws-1', 'term-1', 9), ...runRows('ws-8', 'term-8', 0)]
+    })
+    const next = fakeNext()
+    const result = await createFleetHookHandlers({ store })['agent.tool.before'](toolEvent(), next)
+    expect(result.__pass).toBe(true)
+    expect(next).toHaveBeenCalledTimes(1)
+    // updateUsage({turns:1}) 保留：它是任务级用量报表的数据源，与本轮预算是两件事。
+    expect(store.calls.updateUsage).toEqual([{ taskId: 'T-8', usage: { turns: 1 } }])
+    expect(store.calls.recordIntervention).toHaveLength(0)
+    expect(store.calls.appendAudit.filter((e) => e.kind === 'turn_limit_deny')).toHaveLength(0)
+  })
+
+  it('多轮续跑每轮独立预算：本轮计到上限才拒，拒绝与审计记的是本轮数', async () => {
+    const prior = runRows('ws-1', 'term-1', 5)
+    const almost = storeWith({
+      maxTurns: 5,
+      used: 9,
+      events: [...prior, ...runRows('ws-8', 'term-8', 4)]
+    })
+    expect(
+      (await createFleetHookHandlers({ store: almost })['agent.tool.before'](toolEvent(), fakeNext()))
+        .__pass
+    ).toBe(true)
+    const full = storeWith({
+      maxTurns: 5,
+      used: 9,
+      events: [...prior, ...runRows('ws-8', 'term-8', 5)]
+    })
+    const denied = await createFleetHookHandlers({ store: full })['agent.tool.before'](
+      toolEvent(),
+      fakeNext()
+    )
+    expect(denied.deny).toContain('F-302')
+    // 本轮只用了 5 次（上一轮的 5 次不许算进来），报表累计 10 不进拒绝理由。
+    expect(denied.deny).toContain('计 5 次')
+    expect(full.calls.recordIntervention).toEqual([
+      {
+        taskId: 'T-8',
+        kind: 'needs_you',
+        detail: { reason: 'turn_limit', turns: 5, maxTurns: 5, tool: 'Bash' }
+      }
+    ])
+    expect(full.calls.appendAudit).toEqual([
+      { kind: 'turn_limit_deny', detail: { taskId: 'T-8', turns: 5, maxTurns: 5 } }
+    ])
+  })
+
+  it('旧数据兼容：launched 无 runId 时按该 launched 之后的 tool_call 计，仍能拦停也不崩', async () => {
+    const legacy = [...runRows(null, 'term-8', 4), { kind: 'transition', payload: null, at: 'x' }]
+    const store = storeWith({ maxTurns: 5, used: 40, events: legacy })
+    expect(
+      (await createFleetHookHandlers({ store })['agent.tool.before'](toolEvent(), fakeNext()))
+        .__pass
+    ).toBe(true)
+    const full = storeWith({ maxTurns: 5, used: 40, events: runRows(null, 'term-8', 5) })
+    const denied = await createFleetHookHandlers({ store: full })['agent.tool.before'](
+      toolEvent(),
+      fakeNext()
+    )
+    expect(denied.deny).toContain('F-302')
+    expect(full.calls.appendAudit).toEqual([
+      { kind: 'turn_limit_deny', detail: { taskId: 'T-8', turns: 5, maxTurns: 5 } }
+    ])
+  })
+
+  it('旧数据兼容：run 有 runId 但 tool_call 行没带（列缺失）→ 位置基线照样数到', async () => {
+    const events = [
+      launchedRow('ws-8', 'term-8'),
+      ...Array.from({ length: 5 }, (_, i) => {
+        const row = toolCallRow('ws-8', i)
+        delete row.runId
+        return row
+      })
+    ]
+    const store = storeWith({ maxTurns: 5, used: 5, events })
+    const denied = await createFleetHookHandlers({ store })['agent.tool.before'](
+      toolEvent(),
+      fakeNext()
+    )
+    expect(denied.deny).toContain('F-302')
+  })
+
+  it('旧数据兼容：时间线只有 launched、没有任何 tool_call 行 → 本轮从零开始，放行', async () => {
+    const store = storeWith({ maxTurns: 5, used: 12, events: [launchedRow('ws-8', 'term-8')] })
+    expect(
+      (await createFleetHookHandlers({ store })['agent.tool.before'](toolEvent(), fakeNext()))
+        .__pass
+    ).toBe(true)
+    expect(store.calls.updateUsage).toHaveLength(1)
   })
 
   it('无 maxTurns：放行且完全不读 usage', async () => {
@@ -901,8 +1055,12 @@ describe('F-302：agent.tool.before 回合上限（TUI 计数）', () => {
     expect(result2.deny).toContain('F-304')
   })
 
-  it('记账失败不影响拒绝；store 读取失败如实上抛（onError deny 在链上 fail-closed）', async () => {
-    const store = storeWith({ maxTurns: 5, used: 9 })
+  it('记账失败不影响拒绝；未识别过的终端遇 store 读取失败放行（5020688199）', async () => {
+    const store = storeWith({
+      maxTurns: 5,
+      used: 9,
+      events: runRows('ws-8', 'term-8', 5)
+    })
     store.recordIntervention = async () => {
       throw new Error('audit down')
     }
@@ -915,13 +1073,17 @@ describe('F-302：agent.tool.before 回合上限（TUI 计数）', () => {
     )
     expect(result.deny).toContain('F-302')
 
+    // 5020688199：store 读取失败时，**没识别过**的终端不再是 fleet 的怀疑对象 → 放行。
+    // fail-closed 只保留给已建立 fleet 归属的终端（见下面那个 describe）。
     const boom = fakeStore()
     boom.listTasks = async () => {
       throw new Error('store down')
     }
-    await expect(
-      createFleetHookHandlers({ store: boom })['agent.tool.before'](toolEvent(), fakeNext())
-    ).rejects.toThrow('store down')
+    const passed = await createFleetHookHandlers({ store: boom })['agent.tool.before'](
+      toolEvent(),
+      fakeNext()
+    )
+    expect(passed).toEqual({ __pass: true, event: null })
   })
 
   it('非对象 payload / 缺 terminal 与 workspace → 放行', async () => {
@@ -929,6 +1091,137 @@ describe('F-302：agent.tool.before 回合上限（TUI 计数）', () => {
     const hooks = createFleetHookHandlers({ store })
     expect((await hooks['agent.tool.before'](null, fakeNext())).__pass).toBe(true)
     expect((await hooks['agent.tool.before']({ tool: 'Bash' }, fakeNext())).__pass).toBe(true)
+  })
+})
+
+// 5020688199：manifest 给 agent.tool.before 声明了 onError:'deny'，钩子一抛错宿主就拒掉**所有**
+// 工具调用。所以「这次 store 读失败到底该不该拦」必须由 fleet 归属决定，而不是由易失败的查询决定：
+// 认过的终端继续 fail-closed，没认过的一律放行，别把用户自己的 agent 一起拖死。
+describe('5020688199：store 故障时的 fleet 归属缓存', () => {
+  const toolEvent = (overrides = {}) => ({
+    agent: 'claude-code',
+    workspaceId: 'ws-8',
+    terminalId: 'term-8',
+    tool: 'Bash',
+    input: { command: 'git status' },
+    ...overrides
+  })
+  const wsOnlyEvent = () => ({
+    agent: 'claude-code',
+    workspaceId: 'ws-8',
+    tool: 'Bash',
+    input: { command: 'git status' }
+  })
+  const fleetStore = () =>
+    fakeStore({
+      tasks: [TUI_TASK],
+      eventsByTask: { 'T-8': [launched('T-8', { runId: 'ws-8', paneKey: 'term-8' })] }
+    })
+  const breakStore = (store) => {
+    store.listTasks = async () => {
+      throw new Error('store down')
+    }
+    store.listEvents = async () => {
+      throw new Error('store down')
+    }
+    return store
+  }
+
+  it('未知终端 + store 抛错 → 原样 next() 放行，不做任何记账', async () => {
+    const store = breakStore(fakeStore())
+    const next = fakeNext()
+    const out = await createFleetHookHandlers({ store })['agent.tool.before'](toolEvent(), next)
+    expect(out).toEqual({ __pass: true, event: null })
+    expect(next).toHaveBeenCalledTimes(1)
+    expect(store.calls.appendEvent).toHaveLength(0)
+    expect(store.calls.appendAudit).toHaveLength(0)
+  })
+
+  it('先经正常路径认出该终端，之后 store 故障 → 仍 fail-closed 上抛（onError deny 语义不变）', async () => {
+    const store = fleetStore()
+    const hooks = createFleetHookHandlers({ store })
+    expect((await hooks['agent.tool.before'](toolEvent(), fakeNext())).__pass).toBe(true)
+    breakStore(store)
+    await expect(hooks['agent.tool.before'](toolEvent(), fakeNext())).rejects.toThrow('store down')
+  })
+
+  it('workspaceId 归属同样覆盖：只有 workspaceId 的调用认过之后照样 fail-closed', async () => {
+    const store = fleetStore()
+    const hooks = createFleetHookHandlers({ store })
+    expect((await hooks['agent.tool.before'](wsOnlyEvent(), fakeNext())).__pass).toBe(true)
+    breakStore(store)
+    await expect(hooks['agent.tool.before'](wsOnlyEvent(), fakeNext())).rejects.toThrow('store down')
+  })
+
+  it('agent.prompt.before 精确命中登记的终端，在 store 故障时也算 fleet 归属', async () => {
+    const prompt = '把登录页的跳转修好'
+    const store = fakeStore({
+      tasks: [{ id: 'T-20', status: 'queued', prompt, agentKind: 'claude-code' }]
+    })
+    const hooks = createFleetHookHandlers({ store })
+    const out = await hooks['agent.prompt.before'](
+      { agent: 'claude-code', terminalId: 'term-20', inputKind: 'launch', prompt },
+      fakeNext()
+    )
+    expect(out.event.prompt).toContain('【fleet 收尾】')
+    breakStore(store)
+    await expect(
+      hooks['agent.tool.before'](
+        { agent: 'claude-code', terminalId: 'term-20', tool: 'Bash', input: { command: 'ls' } },
+        fakeNext()
+      )
+    ).rejects.toThrow('store down')
+  })
+
+  it('prompt 钩子对不上 fleet 任务时不登记归属（非 fleet 终端故障仍放行）', async () => {
+    const store = fakeStore({
+      tasks: [{ id: 'T-21', status: 'queued', prompt: '修好登录页', agentKind: 'claude-code' }]
+    })
+    const hooks = createFleetHookHandlers({ store })
+    await hooks['agent.prompt.before'](
+      { agent: 'claude-code', terminalId: 'term-21', inputKind: 'driving', prompt: '随便一句' },
+      fakeNext()
+    )
+    breakStore(store)
+    const out = await hooks['agent.tool.before'](
+      { agent: 'claude-code', terminalId: 'term-21', tool: 'Bash', input: { command: 'ls' } },
+      fakeNext()
+    )
+    expect(out).toEqual({ __pass: true, event: null })
+  })
+
+  it('归属缓存有界：超过上限淘汰最旧，不会无限增长', async () => {
+    const COUNT = 300
+    const tasks = []
+    for (let i = 0; i < COUNT; i += 1) {
+      tasks.push({ id: `T-${i}`, status: 'queued', prompt: `简报 ${i}`, agentKind: 'claude-code' })
+    }
+    const store = fakeStore({ tasks })
+    const hooks = createFleetHookHandlers({ store })
+    for (let i = 0; i < COUNT; i += 1) {
+      await hooks['agent.prompt.before'](
+        { agent: 'claude-code', terminalId: `term-${i}`, inputKind: 'launch', prompt: `简报 ${i}` },
+        fakeNext()
+      )
+    }
+    breakStore(store)
+    // 最旧的那批已被淘汰 → 按「未知终端」放行；最新一批仍按 fleet fail-closed。
+    const evicted = await hooks['agent.tool.before'](
+      { agent: 'claude-code', terminalId: 'term-0', tool: 'Bash', input: { command: 'ls' } },
+      fakeNext()
+    )
+    expect(evicted).toEqual({ __pass: true, event: null })
+    await expect(
+      hooks['agent.tool.before'](
+        {
+          agent: 'claude-code',
+          terminalId: `term-${COUNT - 1}`,
+          tool: 'Bash',
+          input: { command: 'ls' }
+        },
+        fakeNext()
+      )
+    ).rejects.toThrow('store down')
   })
 })
 
@@ -1054,14 +1347,58 @@ describe('WP3.2：agent.prompt.before 收尾指令', () => {
     ])
   })
 
-  it('宿主送的是任务提示词的超集（前缀命中）也算 fleet 的首轮', async () => {
-    const { store, hooks } = env()
+  // 5020688188：旧判据 `prompt.startsWith(own)` 让短提示词变成通配符——任务「Fix」会把用户的
+  // 「Fix logging」认成 fleet 首轮。派发路径本身已由调度器拼好收尾指令（fleet-scheduler
+  // withDispatchWrapUp），钩子只是兜底，兜底必须只认已注册派发的原文。
+  it('任意前缀不算 fleet 派发：任务「Fix」不命中「Fix logging」，原样放行', async () => {
+    const { store, hooks } = env({ prompt: 'Fix' })
     const out = await hooks['agent.prompt.before'](
-      ev({ prompt: `${P}，另外补一条测试` }),
+      ev({ inputKind: 'driving', prompt: 'Fix logging' }),
       fakeNext()
     )
-    expect(out.event.prompt).toContain(MARKER)
+    expect(out).toEqual({ __pass: true, event: null })
+    expect(store.calls.appendAudit).toHaveLength(0)
+  })
+
+  it('只有精确等于任务提示词才追加；前缀超集/后缀变体一律原样放行', async () => {
+    const { store, hooks } = env()
+    for (const prompt of [`${P}，另外补一条测试`, P.slice(0, 3), `${P} ！`, `请 ${P}`]) {
+      const out = await hooks['agent.prompt.before'](
+        ev({ inputKind: 'driving', prompt }),
+        fakeNext()
+      )
+      expect(out, prompt).toEqual({ __pass: true, event: null })
+    }
+    expect(store.calls.appendAudit).toHaveLength(0)
+    // 精确命中仍然注入并审计（修复不许把兜底通道一起关掉）
+    const hit = await hooks['agent.prompt.before'](ev(), fakeNext())
+    expect(hit.event.prompt).toContain(MARKER)
     expect(store.calls.appendAudit).toHaveLength(1)
+  })
+
+  it('多条精确命中取 updatedAt 最新的一条', async () => {
+    const store = fakeStore({
+      tasks: [
+        { id: 'T-old', status: 'queued', prompt: P, updatedAt: '2026-12-01T00:00:00.000Z' },
+        { id: 'T-new', status: 'running', prompt: P, updatedAt: '2026-12-08T00:00:00.000Z' },
+        { id: 'T-mid', status: 'queued', prompt: P, updatedAt: '2026-12-05T00:00:00.000Z' }
+      ]
+    })
+    const hooks = createFleetHookHandlers({ store })
+    const out = await hooks['agent.prompt.before'](ev(), fakeNext())
+    expect(out.event.prompt).toContain(MARKER)
+    expect(store.calls.appendAudit).toEqual([
+      {
+        kind: 'prompt.wrap_up',
+        detail: {
+          taskId: 'T-new',
+          promptLength: P.length,
+          rawLength: P.length,
+          sentLength: P.length + FLEET_WRAP_UP_DIRECTIVE.length,
+          inputKind: 'launch'
+        }
+      }
+    ])
   })
 
   it('driving / orchestration 命中任务同样追加（实机：fleet 的 terminal.sendText 落 driving）', async () => {

@@ -809,7 +809,9 @@ describe('TaskEventView.runId（F-707 轮次归属的加性投影）', () => {
   })
 
   // §1.5.3：task.events 过 D83 去重（键 kind|payload、只留最后一条），而 why 链用原始行。
-  it('D83 折叠会把某一轮从这一列抹掉：同内容跨两轮只剩后一轮的 runId', async () => {
+  // 5020704455：键里必须有 runId。上一版只比 kind|payload，于是同一句话在两轮里各出现一次时
+  // 前一轮被整条抹掉——轮次分组（F-707）看到的正是「这一轮什么都没干」的假象。
+  it('D83 折叠按轮分家：同内容跨两轮都保留，各自带自己的 runId', async () => {
     const { observer, posted } = build({
       store: fakeStore([
         {
@@ -824,8 +826,72 @@ describe('TaskEventView.runId（F-707 轮次归属的加性投影）', () => {
     })
     await observer.emit()
     const events = posted[0].tasks[0].events
+    expect(events).toHaveLength(2)
+    // 视图新→旧：后一轮在前。
+    expect(events.map((event) => event.runId)).toEqual(['r-2', 'r-1'])
+  })
+
+  it('同一 run 里的重复仍然折叠成一条（保留最后一条），不把去重整个废掉', async () => {
+    const { observer, posted } = build({
+      store: fakeStore([
+        {
+          id: 'T-1',
+          status: 'running',
+          events: [
+            row(1, '同一句话', iso(T0), { runId: 'r-1' }),
+            row(2, '同一句话', iso(T0 + 100), { runId: 'r-1' }),
+            row(3, '同一句话', iso(T0 + 200), { runId: 'r-2' })
+          ]
+        }
+      ])
+    })
+    await observer.emit()
+    const events = posted[0].tasks[0].events
+    expect(events).toHaveLength(2)
+    expect(events.map((event) => [event.runId, event.at])).toEqual([
+      ['r-2', iso(T0 + 200)],
+      ['r-1', iso(T0 + 100)]
+    ])
+  })
+
+  it('没有 runId 的行按空串归一：旧库重复照折叠，有轮次的与无轮次的各算一条', async () => {
+    const { observer, posted } = build({
+      store: fakeStore([
+        {
+          id: 'T-1',
+          status: 'running',
+          events: [
+            row(1, '旧库重复', iso(T0)),
+            row(2, '旧库重复', iso(T0 + 100), { runId: '' }),
+            row(3, '旧库重复', iso(T0 + 200), { runId: 'r-1' })
+          ]
+        }
+      ])
+    })
+    await observer.emit()
+    const events = posted[0].tasks[0].events
+    // 缺列与空串是同一条判据（都归到空串）→ 折叠留最后一条；带 r-1 的那条属另一轮 → 保留。
+    expect(events).toHaveLength(2)
+    expect(events.map((event) => event.at)).toEqual([iso(T0 + 200), iso(T0 + 100)])
+  })
+
+  it('脏 runId（identity: 前缀）与投影口径同一档：按无轮次归一，不会各留一份', async () => {
+    const { observer, posted } = build({
+      store: fakeStore([
+        {
+          id: 'T-1',
+          status: 'running',
+          events: [
+            row(1, '同一句话', iso(T0)),
+            row(2, '同一句话', iso(T0 + 100), { runId: 'identity:wt2:local:abc' })
+          ]
+        }
+      ])
+    })
+    await observer.emit()
+    const events = posted[0].tasks[0].events
     expect(events).toHaveLength(1)
-    expect(events[0].runId).toBe('r-2')
+    expect(events[0]).toHaveProperty('runId', null)
   })
 })
 
@@ -2107,6 +2173,88 @@ describe('D11：agents.list 对账收口（丢失 agent 状态事件的兜底）
     expect(observer.stats().reconciled).toBe(1)
   })
 
+  /**
+   * 5020688364：审计去重 ≠ 交付确认。原先 `reconciledKeys` 在记完审计、还没交给 onAgentEvent 之前
+   * 就入集合，回调一抛错（catch 掉不回灌轮询）这个回合就永久不再交付——审计说「已收口」，任务却
+   * 一直挂在 running。现在两条线分开：审计每 taskId+startedAt 只记一次，交付要成功（或任务确认已
+   * 不 running）才算数。
+   */
+  it('交付抛错 → 下一轮任务仍 running 时重试；成功后不再重投，审计始终一条', async () => {
+    const store = fakeStore([runningTaskWithPane()])
+    const host = fakeHost({
+      agents: [{ terminalId: 'term-1', state: 'done', stateStartedAt: T0 + 1000 }]
+    })
+    let broken = true
+    const onAgentEvent = vi.fn(async () => {
+      if (broken) {
+        broken = false
+        throw new Error('事件通道忙')
+      }
+    })
+    const { observer } = build({ store, host, onAgentEvent })
+    await observer.pollNow()
+    expect(onAgentEvent).toHaveBeenCalledTimes(1)
+    // 抛错这轮：审计已记（事实发生了），交付没成。
+    expect(store.__audits.filter((entry) => entry.kind === 'reconcile.agent_done')).toHaveLength(1)
+    await observer.pollNow()
+    expect(onAgentEvent).toHaveBeenCalledTimes(2)
+    expect(store.__audits.filter((entry) => entry.kind === 'reconcile.agent_done')).toHaveLength(1)
+    expect(observer.stats().reconciled).toBe(1)
+    // 第二轮交付成功 → 出表，不再打扰。
+    await observer.pollNow()
+    await observer.pollNow()
+    expect(onAgentEvent).toHaveBeenCalledTimes(2)
+  })
+
+  it('交付一直抛错时每轮各试一次，审计与 reconciled 不重复累计', async () => {
+    const store = fakeStore([runningTaskWithPane()])
+    const host = fakeHost({
+      agents: [{ terminalId: 'term-1', state: 'done', stateStartedAt: T0 + 1000 }]
+    })
+    const onAgentEvent = vi.fn(async () => {
+      throw new Error('事件通道忙')
+    })
+    const { observer } = build({ store, host, onAgentEvent })
+    for (let i = 0; i < 3; i += 1) await observer.pollNow()
+    expect(onAgentEvent).toHaveBeenCalledTimes(3)
+    expect(store.__audits.filter((entry) => entry.kind === 'reconcile.agent_done')).toHaveLength(1)
+    expect(observer.stats().reconciled).toBe(1)
+  })
+
+  it('交付抛错后任务已收口（不再 running）→ 停止重试', async () => {
+    const store = fakeStore([runningTaskWithPane()])
+    const host = fakeHost({
+      agents: [{ terminalId: 'term-1', state: 'done', stateStartedAt: T0 + 1000 }]
+    })
+    const onAgentEvent = vi.fn(async () => {
+      throw new Error('事件通道忙')
+    })
+    const { observer } = build({ store, host, onAgentEvent })
+    await observer.pollNow()
+    expect(onAgentEvent).toHaveBeenCalledTimes(1)
+    store.__tasks[0].status = 'wait_review'
+    await observer.pollNow()
+    await observer.pollNow()
+    expect(onAgentEvent).toHaveBeenCalledTimes(1)
+  })
+
+  it('续跑后同一任务的新回合（stateStartedAt 变了）算新对账：再记一条审计并交付', async () => {
+    const store = fakeStore([runningTaskWithPane()])
+    const agent = { terminalId: 'term-1', state: 'done', stateStartedAt: T0 + 1000 }
+    const host = fakeHost({ agents: [agent] })
+    const onAgentEvent = vi.fn(async () => {
+      throw new Error('事件通道忙')
+    })
+    const { observer } = build({ store, host, onAgentEvent })
+    await observer.pollNow()
+    agent.stateStartedAt = T0 + 9000
+    await observer.pollNow()
+    const audits = store.__audits.filter((entry) => entry.kind === 'reconcile.agent_done')
+    expect(audits.map((entry) => entry.detail.stateStartedAt)).toEqual([T0 + 1000, T0 + 9000])
+    expect(onAgentEvent).toHaveBeenCalledTimes(2)
+    expect(observer.stats().reconciled).toBe(2)
+  })
+
   it('回调缺失时只记审计、绝不自行改任务状态', async () => {
     const store = fakeStore([runningTaskWithPane()])
     store.transitionTask = vi.fn(async () => {})
@@ -2422,6 +2570,51 @@ describe('D65：lastEvent 摘要的前缀语义与宿主环境泄露过滤', () 
       const kept = stripHostEnvNoise(prose)
       expect(kept, `吞了人话「${prose}」`).toContain(tail)
       expect(kept, `漏了宿主路径「${prose}」`).not.toMatch(/[A-Za-z]:[\\/]/)
+    }
+  })
+
+  // 5020704167：旧 POSIX 判据把组件量词写成 (?:[A-Za-z0-9._~-]+\/?){2,}，嵌套量词在无锚点失败时
+  // 指数回溯（本机实测 34 字符 20s）。答案文本要过事件投影、截断发生在过滤之后，所以这条
+  // 判据直接坐在宿主机可控的输入上。重写后组件之间必须有显式 `/`，回溯点唯一 ⇒ 线性。
+  it('POSIX 路径判据线性：真路径仍命中、普通文本不误伤、恶意串不指数回溯（ReDoS 回归）', () => {
+    const posix = HOST_ENV_NOISE.find((criterion) => criterion.name === 'POSIX 路径独占整行')
+    expect(posix, 'HOST_ENV_NOISE 里没有 POSIX 路径判据').toBeTruthy()
+    // 量词套量词就是这条回溯的根；显式分隔符版本不允许再出现区间量词。
+    expect(posix.re.source, `POSIX 判据又出现区间量词：${posix.re.source}`).not.toContain('{')
+
+    for (const path of [
+      '/tmp/fleet-scratch/outbox/',
+      '/var/log/app.log',
+      '/home/user/.orca/plugins-data/fleet-console/fleet.db',
+      '/srv/app',
+      '/a/b'
+    ]) {
+      expect(posix.re.test(path), `漏了真路径 ${path}`).toBe(true)
+      expect(isHostEnvNoiseLine(path), `整行判据漏了 ${path}`).toBe(true)
+      expect(stripHostEnvNoise(path), `${path} 没被整行剔掉`).toBe('')
+    }
+    for (const keep of [
+      '/tmp',
+      '/a',
+      '/',
+      '//',
+      '/tmp/',
+      'src/main/foo.ts',
+      '改完 /tmp/a/b 那一行',
+      '/tmp/x y',
+      'http://host/a/b'
+    ]) {
+      expect(posix.re.test(keep), `误伤了 ${keep}`).toBe(false)
+    }
+
+    // 恶意串：首段没有可切的分隔符，只能整段失败；长度翻倍耗时不许翻数倍。
+    for (const length of [24, 26, 28, 30, 34, 40, 64]) {
+      const evil = `/${'a'.repeat(length - 2)}!`
+      expect(posix.re.test(evil), `${length} 字符恶意串被判成路径`).toBe(false)
+      const started = performance.now()
+      expect(isHostEnvNoiseLine(evil)).toBe(false)
+      expect(stripHostEnvNoise(evil)).toBe(evil)
+      expect(performance.now() - started, `${length} 字符恶意串耗时失控`).toBeLessThan(50)
     }
   })
 

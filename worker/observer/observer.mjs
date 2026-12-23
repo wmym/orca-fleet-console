@@ -248,7 +248,10 @@ export const HOST_ENV_NOISE = Object.freeze([
   // bash / zsh 提示符：user@host:~/dir$、root@host:/tmp#
   { name: 'user@host 提示符', re: /^[A-Za-z0-9._$-]+@[A-Za-z0-9._-]+[:\s][^\n]*[$#>]\s*$/ },
   // POSIX 绝对路径独占整行（≥2 段，不吃单个 `/` 或一个词）。
-  { name: 'POSIX 路径独占整行', re: /^\/(?:[A-Za-z0-9._~-]+\/?){2,}$/ },
+  // 5020704167：组件必须显式以 `/` 收尾（`(?:X+\/)+X+\/?`），不许写成 `(?:X+\/?){2,}`——
+  // 那个嵌套量词在「整行以非路径字符收尾」的输入上指数回溯（实测 34 字符 20s），而答案文本
+  // 是先过本判据、后截断的。editor/board-host-env.ts 的同一条必须逐字同步（对拍见两侧测试）。
+  { name: 'POSIX 路径独占整行', re: /^\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]+\/?$/ },
   // UNC 共享路径独占整行。
   { name: 'UNC 路径独占整行', re: /^\\\\[A-Za-z0-9._$-]+(?:\\[^\s]*)+\\?$/ },
   // 只剩提示符符元的空行（`$`、`>`、`]}`）。
@@ -355,9 +358,13 @@ export function eventViewText(event) {
  *
  * WHY 投影层做而不是只修写入侧：写入侧的 dedup_key 只能保证「以后不再产生」，**存量 659 行**
  * 按硬性边界不许删改（破坏性操作需用户拍板）。评审看到的必须是真账，所以读的时候也要收口。
- * 键 = `kind` + payload 的稳定序列化（与 store 落库的 JSON 同序：payload 是从那份 JSON 解析来的）。
+ * 键 = `kind` + payload 的稳定序列化（与 store 落库的 JSON 同序：payload 是从那份 JSON 解析来的）
+ * **+ runId**（5020704455）：同一句话在两轮里各出现一次是两件真事（比如两轮都跑了同一条 `git status`），
+ * 按 kind|payload 折叠会把前一轮抹成一个空轮——F-707 的轮次分组直接看错。runId 走 eventRunId
+ * 同一档归一（缺列 / 空串 / 非字符串 / `identity:` 脏值都是「无轮次」），否则视图里 runId 同为 null
+ * 的两条会各留一份，折叠又退回去重失效。
  * 纯函数，不动入参；给 null/非数组回空表。
- * @param {Array<{ kind?: string, payload?: unknown }>|null|undefined} events 旧→新
+ * @param {Array<{ kind?: string, payload?: unknown, runId?: unknown }>|null|undefined} events 旧→新
  * @returns {Array<{ kind?: string, payload?: unknown }>} 旧→新，无同内容重复
  */
 export function dedupeEventRows(events) {
@@ -367,12 +374,12 @@ export function dedupeEventRows(events) {
   return list.filter((event, i) => lastIndex.get(eventRowKeyOf(event)) === i)
 }
 
-/** @param {{ kind?: string, payload?: unknown }|null|undefined} event @returns {string} */
+/** @param {{ kind?: string, payload?: unknown, runId?: unknown }|null|undefined} event @returns {string} */
 function eventRowKeyOf(event) {
   const payload = event?.payload
   const body =
     typeof payload === 'string' ? payload : (JSON.stringify(payload ?? null) ?? String(payload))
-  return `${event?.kind ?? ''}|${body}`
+  return `${event?.kind ?? ''}|${eventRunId(event) ?? ''}|${body}`
 }
 
 /**
@@ -699,8 +706,14 @@ export function createObserver({
    *  projectId?: string|null, branch: string|null, status?: { state: string } }>} 最近一次轮询的 workspace 行。 */
   let workspaceRows = []
   let agentsRows = []
-  /** D11 对账去重：已处理过的 `${taskId}\u0000${stateStartedAt}`，同一任务同一回合只收口一次。 */
+  /** D11 对账审计去重：已记过审计的 `${taskId}\u0000${stateStartedAt}`，同一回合只留一条审计。 */
   const reconciledKeys = new Set()
+  /**
+   * 5020688364：对账**交付**确认表（与上面的审计去重分开）。放这里的是 `onAgentEvent` 已成功
+   * 交回事件路径的回合；没进表的（抛错）下一轮还会再试。审计一次 ≠ 收口送达——原先两者共用
+   * `reconciledKeys`，回调抛错被吞后这个回合永久跳过，任务就一直挂在 running。
+   */
+  const reconcileDelivered = new Set()
   /** D14 按 workspace 查询失败去重：workspaceId → 上次审计过的错误文本（成功即清）。 */
   const reconcileWorkspaceErrors = new Map()
   /** D14 旧宿主不认 `agents.list { workspaceId }`（invalid_params）：永久退回无参兜底，不再白调。 */
@@ -872,7 +885,8 @@ export function createObserver({
    * 逐个追加 `agents.list { workspaceId }`，合并后统一对账。命中「agent done 但任务还 running」时，
    * 先落一条 reconcile.agent_done 审计；若注入了 onAgentEvent，再把收口交回既有 agent.status.changed
    * 事件路径（状态机仍归 scheduler，observer 自己不迁移状态）。回调缺失时只记审计、绝不改状态。
-   * 同一任务同一 stateStartedAt 只处理一次（进程内去重）。任何异常吞掉，不影响本轮轮询。
+   * 同一任务同一 stateStartedAt 的审计只记一次（进程内去重）；交付另按 reconcileDelivered 记账，
+   * 抛错未送达的回合会在后续对账里重试，直到成功或任务不再 running（5020688364）。任何异常吞掉，不影响本轮轮询。
    *
    * 降级：单个 workspace 查询失败只跳过该 workspace（记一次去重审计），其余 workspace 与无参兜底
    * 照常；旧宿主不认 workspaceId 参数（invalid_params）则本进程永久退回无参调用。绝不据查询失败
@@ -977,30 +991,34 @@ export function createObserver({
     }
     for (const hit of hits) {
       const key = `${hit.taskId}\u0000${hit.stateStartedAt ?? ''}`
-      if (reconciledKeys.has(key)) continue
-      reconciledKeys.add(key)
-      reconciledCount += 1
-      await audit('reconcile.agent_done', {
-        taskId: hit.taskId,
-        terminalId: hit.terminalId,
-        state: hit.state,
-        stateStartedAt: hit.stateStartedAt,
-        source: 'agents.list',
-        ...(hit.sessionId === undefined ? {} : { sessionId: hit.sessionId })
-      })
-      if (typeof onAgentEvent === 'function') {
-        try {
-          // 与宿主 agent.status.changed 兼容：既有转发路径的 resolveAgentEventTaskId 认 terminalId/paneKey。
-          await onAgentEvent({
-            terminalId: hit.terminalId,
-            paneKey: hit.terminalId,
-            state: 'done',
-            receivedAt: now(),
-            ...(hit.sessionId === undefined ? {} : { sessionId: hit.sessionId })
-          })
-        } catch {
-          // 事件路径失败不回灌轮询；同一回合已去重，不再重试（避免刷屏）。
-        }
+      // 审计：每 taskId+startedAt 一条，记的是「本轮看到该回合已 done」这个事实，重复轮询不再刷审计。
+      if (!reconciledKeys.has(key)) {
+        reconciledKeys.add(key)
+        reconciledCount += 1
+        await audit('reconcile.agent_done', {
+          taskId: hit.taskId,
+          terminalId: hit.terminalId,
+          state: hit.state,
+          stateStartedAt: hit.stateStartedAt,
+          source: 'agents.list',
+          ...(hit.sessionId === undefined ? {} : { sessionId: hit.sessionId })
+        })
+      }
+      // 交付：独立于审计的去重。`reconcileAgentDone` 只对 running 任务产出，所以任务被 scheduler
+      // 收口（或人工处置）后这里自然不再重试；还在 running 而上次抛错的回合则每轮再试一次。
+      if (typeof onAgentEvent !== 'function' || reconcileDelivered.has(key)) continue
+      try {
+        // 与宿主 agent.status.changed 兼容：既有转发路径的 resolveAgentEventTaskId 认 terminalId/paneKey。
+        await onAgentEvent({
+          terminalId: hit.terminalId,
+          paneKey: hit.terminalId,
+          state: 'done',
+          receivedAt: now(),
+          ...(hit.sessionId === undefined ? {} : { sessionId: hit.sessionId })
+        })
+        reconcileDelivered.add(key)
+      } catch {
+        // 交付失败不回灌轮询、也不计数：留在 reconcileDelivered 之外，由下一轮对账重试。
       }
     }
   }

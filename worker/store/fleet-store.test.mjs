@@ -2006,3 +2006,157 @@ describe('D83 入账幂等：events.dedup_key / creditRunUsage / setEventPayload
     })
   })
 })
+
+/**
+ * G8 §8.5：creditRunUsage 的「本轮已入账」高水位必须只认**实际观测**，且读改写落在同一条写事务里。
+ * 旧实现的两处失真：
+ * - 未观测的字段被 `COALESCE(charged_x, 0) + 0` 顺手写成 0 → 「用量未知」在库里变成「已知为 0」；
+ * - 增量为 0 就整笔早退 → 首个观测真的是 0 时，这个「已知 0」从来没落过库。
+ * charged_* 两列不进 listRuns 的返回面（宿主用不到），只能按真机口径直连读库核对。
+ */
+describe('G8 §8.5 creditRunUsage 高水位只认观测', () => {
+  /** @returns {Promise<{turns: number|null, tokens: number|null}>} 库里的本轮已入账高水位 */
+  async function readCharged(path, runId) {
+    const raw = new DatabaseSync(path)
+    try {
+      const row = raw
+        .prepare('SELECT charged_turns, charged_tokens FROM runs WHERE run_id = ?')
+        .get(runId)
+      return {
+        turns: row?.charged_turns ?? null,
+        tokens: row?.charged_tokens ?? null
+      }
+    } finally {
+      raw.close()
+    }
+  }
+
+  /** 开一轮可入账的 run（claim 语义的测试替身：running + 新 run 行）。 */
+  async function openRun(store, t) {
+    await store.transitionTask(t.id, 'running', { actor: 'test' })
+    return store.startRun(t.id)
+  }
+
+  it('只观测 turns：tokens 保持未知（NULL），不被顺手写成 0', async () => {
+    const { store, path } = await makeStore('credit-partial')
+    const t = await makeQueued(store, 'P1', 'partial')
+    const { runId } = await openRun(store, t)
+
+    expect(await store.creditRunUsage(t.id, runId, { turns: 5 })).toEqual({
+      turns: 5,
+      tokens: 0
+    })
+
+    expect(await readCharged(path, runId)).toEqual({ turns: 5, tokens: null })
+    // 之后才观测到 tokens：从「未知」起算，不是从假的 0 起算（结果相同，来源不同）
+    expect(await store.creditRunUsage(t.id, runId, { tokens: 800 })).toEqual({
+      turns: 0,
+      tokens: 800
+    })
+    expect(await readCharged(path, runId)).toEqual({ turns: 5, tokens: 800 })
+    expect(await store.getUsage(t.id)).toEqual({ turns: 5, tokens: 800 })
+  })
+
+  it('首个观测是 0 也要落库：已知 0 ≠ 未知，且总额不动', async () => {
+    const { store, path } = await makeStore('credit-zero')
+    const t = await makeQueued(store, 'P1', 'zero')
+    const { runId } = await openRun(store, t)
+
+    expect(await store.creditRunUsage(t.id, runId, { turns: 0, tokens: 0 })).toEqual({
+      turns: 0,
+      tokens: 0
+    })
+
+    // 「本轮真的观测过、观测到 0」是结论，必须与「没观测过」在库里分得开
+    expect(await readCharged(path, runId)).toEqual({ turns: 0, tokens: 0 })
+    // 总额一个不加：0 没有可加的部分，tasks 的累计值保持「至今没入账」的原样（NULL 不是脏值）
+    expect(await store.getUsage(t.id)).toEqual({ turns: null, tokens: null })
+    // 已知 0 之后再来更大的观测值：补差额而不是全额（0 已入账这个事实要生效）
+    expect(await store.creditRunUsage(t.id, runId, { turns: 3 })).toEqual({ turns: 3, tokens: 0 })
+    expect(await readCharged(path, runId)).toEqual({ turns: 3, tokens: 0 })
+    expect(await store.getUsage(t.id)).toEqual({ turns: 3, tokens: null })
+  })
+
+  it('已知状态一旦建立就不回退：后续只观测别的字段时不抹掉它', async () => {
+    const { store, path } = await makeStore('credit-keep-zero')
+    const t = await makeQueued(store, 'P1', 'keep')
+    const { runId } = await openRun(store, t)
+    await store.creditRunUsage(t.id, runId, { turns: 0 })
+
+    await store.creditRunUsage(t.id, runId, { tokens: 120 })
+    expect(await readCharged(path, runId)).toEqual({ turns: 0, tokens: 120 })
+
+    // 重复回流（同值）不产生任何写：已知 0 也不会被退回未知
+    expect(await store.creditRunUsage(t.id, runId, { turns: 0, tokens: 120 })).toEqual({
+      turns: 0,
+      tokens: 0
+    })
+    expect(await readCharged(path, runId)).toEqual({ turns: 0, tokens: 120 })
+  })
+
+  it('高水位只抬不降：charged = max(旧, 观测)，降序回流既不记账也不改库', async () => {
+    const { store, path } = await makeStore('credit-fall')
+    const t = await makeQueued(store, 'P1', 'fall')
+    const { runId } = await openRun(store, t)
+    await store.creditRunUsage(t.id, runId, { turns: 13, tokens: 1300 })
+    const before = await readCharged(path, runId)
+
+    expect(await store.creditRunUsage(t.id, runId, { turns: 5, tokens: 500 })).toEqual({
+      turns: 0,
+      tokens: 0
+    })
+    expect(await readCharged(path, runId)).toEqual(before)
+    // 升序观测只补差额（不是把观测值再加一遍）
+    expect(await store.creditRunUsage(t.id, runId, { turns: 20, tokens: 1300 })).toEqual({
+      turns: 7,
+      tokens: 0
+    })
+    expect(await readCharged(path, runId)).toEqual({ turns: 20, tokens: 1300 })
+    expect(await store.getUsage(t.id)).toEqual({ turns: 20, tokens: 1300 })
+  })
+
+  it('并发同名观测只计一次（读高水位与写回在同一条事务里）', async () => {
+    const { store: a, path } = await makeStore('credit-concurrent')
+    // 第二个实例指向同一文件＝两个 worker 进程各读各的高水位（claimNextQueued 同款口径）
+    const b = trackStore(await createFleetStore(path))
+    await b.open()
+    const t = await makeQueued(a, 'P1', 'conc')
+    await a.transitionTask(t.id, 'running', { actor: 'test' })
+    const { runId } = await a.startRun(t.id)
+
+    const results = await Promise.all([
+      a.creditRunUsage(t.id, runId, { turns: 10, tokens: 900 }),
+      b.creditRunUsage(t.id, runId, { turns: 10, tokens: 900 }),
+      a.creditRunUsage(t.id, runId, { turns: 25, tokens: 900 }),
+      b.creditRunUsage(t.id, runId, { turns: 25, tokens: 900 })
+    ])
+
+    const turnsCredited = results.reduce((sum, r) => sum + r.turns, 0)
+    const tokensCredited = results.reduce((sum, r) => sum + r.tokens, 0)
+    expect(turnsCredited).toBe(25)
+    expect(tokensCredited).toBe(900)
+    expect(await readCharged(path, runId)).toEqual({ turns: 25, tokens: 900 })
+    expect(await a.getUsage(t.id)).toEqual({ turns: 25, tokens: 900 })
+    expect(await b.getUsage(t.id)).toEqual({ turns: 25, tokens: 900 })
+  })
+
+  it('run 行不存在（内存替身/收口后回流）：退回增量语义且只传观测到的字段', async () => {
+    const { store } = await makeStore('credit-norun')
+    const t = await makeQueued(store, 'P1', 'norun')
+    await store.transitionTask(t.id, 'running', { actor: 'test' })
+    await store.updateUsage(t.id, { turns: 4, tokens: 400 })
+
+    expect(await store.creditRunUsage(t.id, 'run-never-exists', { turns: 6 })).toEqual({
+      turns: 6,
+      tokens: 0
+    })
+    // 未观测的 tokens 既不加账也不清零（别的通道记过的值要保留）
+    expect(await store.getUsage(t.id)).toEqual({ turns: 10, tokens: 400 })
+    // 全未观测（null/脏值）→ 一次写都不发
+    expect(await store.creditRunUsage(t.id, 'run-never-exists', { turns: null })).toEqual({
+      turns: 0,
+      tokens: 0
+    })
+    expect(await store.getUsage(t.id)).toEqual({ turns: 10, tokens: 400 })
+  })
+})

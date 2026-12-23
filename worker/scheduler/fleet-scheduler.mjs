@@ -45,6 +45,7 @@ import {
   headlessEventKey,
   headlessModelArg,
   isHeadlessAgentKind,
+  isHeadlessResultError,
   judgeObservedSession,
   planHeadlessDispatchPrompt,
   removeDispatchPromptFile,
@@ -250,6 +251,15 @@ export const LAUNCH_ORPHAN_GRACE_MS = 120_000
 const AUTO_RESUME_QUEUE_REASON = 'timeout_auto_resume'
 
 /**
+ * G8 §8.2：超时想自动续跑，但旧进程/旧终端没能确认停住时的收口 reason。
+ * 与 timeout_final 分开记，是因为两者的处置完全不同：timeout_final 是「预算用尽」，
+ * 这一条是「护栏没能把现场按下来」——后者要去查的是宿主终端面，不是 agent 跑得太慢。
+ * 不进 CIRCUIT_FAILURE_REASONS（与 dispatch_failed / terminal_gone 同口径：护栏自身的失败
+ * 不该累加成 agent 的连败），但仍是终态 failed，需要人工介入。
+ */
+export const TIMEOUT_STOP_UNCONFIRMED_REASON = 'timeout_stop_unconfirmed'
+
+/**
  * 「认领后复用既有工作树」来源的入队 reason 集合（F-206 × E6/决议 28·29②）。
  * 调度器据此决定认领后走复用通道（runner.resume / 同树重开），而不是重新 launch 让宿主建一棵新树。
  *
@@ -335,6 +345,55 @@ export function planResumeDispatch(events) {
   }
   if (sessionId === null) return null
   return { sessionId, workspaceId, paneKey, text: queueText }
+}
+
+/**
+ * G8 §8.3：回落 launch 时找回「最后一条 queued 的人工答复」（纯函数）。
+ *
+ * 为什么和 planResumeDispatch 分开：detail.text 原先只由续跑判据带进 runner.resume，一旦分岔不成立
+ * （人工路缺会话锚点）、runner 压根没有 resume（老宿主），或 resume 抛错回退，正文就随分岔一起丢了——
+ * 回落的那轮 launch 只带原始 brief，用户答过的内容 agent 再问一遍，白烧一轮。
+ * 读法与 planResumeDispatch 同源（**最后一条**送进 queued 的 transition），但只认人工入队的 reason：
+ * - 'answered'：正文通常已由 task-actions 的 terminal.sendText 注入旧终端，transition 不带 detail.text
+ *   → 这里天然取到 null，不会二次注入；旧终端已死（回退 launch）时才由落库的 detail.text 顶上。
+ * - 'resumed_by_user'：failed→queued 人工重试，正文只在 detail.text 里。
+ * - 'timeout_auto_resume' 不在集合内：那是调度器自造的续跑话术（AUTO_RESUME_CONTINUE_TEXT），
+ *   不是用户答复，塞进 brief 会把「接着上次继续」变成第二轮的伪答复。
+ * @param {Array<{ kind: string, payload: { to?: string, reason?: string|null, detail?: { text?: unknown }|null }|null }>|null|undefined} events
+ * @returns {string|null} 非空正文；没带/空白串/脏 detail → null（绝不合成空串）
+ */
+export const FALLBACK_ANSWER_QUEUE_REASONS = Object.freeze(['answered', 'resumed_by_user'])
+
+export function readQueuedAnswerText(events) {
+  const list = Array.isArray(events) ? events : []
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const event = list[i]
+    if (event?.kind !== 'transition' || event.payload?.to !== 'queued') continue
+    if (!FALLBACK_ANSWER_QUEUE_REASONS.includes(event.payload?.reason ?? null)) return null
+    const detail = event.payload.detail
+    const text = detail && typeof detail === 'object' && !Array.isArray(detail) ? detail.text : null
+    return typeof text === 'string' && text.trim() !== '' ? text : null
+  }
+  return null
+}
+
+/** 并入回落提示词时的分段标记（与 FLEET_WRAP_UP_MARKER 同一「显式分段」风格，事后能一眼认出边界）。 */
+export const QUEUED_ANSWER_PREFIX = '【fleet 人工答复】'
+
+/**
+ * 把答复并进**交给 runner 的那份拷贝**的提示词（库里 tasks.prompt 不许动）。
+ * 原文里已经出现同一段答复（宿主/老数据合并过）就原样返回——重复合并会让 agent 收到两遍同样的话，
+ * 而且 D83 的收尾幂等前提（includes 判据）同样经不起重复拼接。
+ * @param {string} prompt 任务原文
+ * @param {string|null} answer readQueuedAnswerText 的结果
+ * @returns {string}
+ */
+export function mergeQueuedAnswer(prompt, answer) {
+  const base = typeof prompt === 'string' ? prompt : ''
+  if (typeof answer !== 'string' || answer.trim() === '') return base
+  if (base.includes(answer)) return base
+  const block = `${QUEUED_ANSWER_PREFIX}${answer}`
+  return base === '' ? block : `${base}\n\n${block}`
 }
 
 /**
@@ -541,6 +600,15 @@ export function createFleetScheduler({
   /** TUI usage 通道不可用的 audit 是否已记过（宿主永久不支持时只记一次，不每 tick 刷）。 */
   let usageChannelNoted = false
   /**
+   * G8 §8.2：本轮 enforceTimeouts 在入队前**已经确认关掉**的终端（taskId → paneKey[]）。
+   * 只在本 tick 内有效（每轮开头清空）：dispatch 紧接着就在新老同一个工作树里重开一轮，
+   * launchClaimed 尾部的 new_round 清理若再去关同一批 paneKey，宿主只会回「终端不存在」，
+   * 把一次正常续跑染成 task.terminal_close_failed 的假告警。生命周期与判定都限定在同一 tick，
+   * 因此不需要跨重启的持久化，也不会随任务数无界增长。
+   * @type {Map<string, string[]>}
+   */
+  let haltedPaneKeys = new Map()
+  /**
    * 已记过 queue_starved 的项目（D8）。KV 可用时落 `starve.seen` 持久化（重启不重复刷屏），
    * 不可用/读写失败就退化为这个内存集合（starveKvUsable 置 false 后不再尝试，避免每 tick 撞墙）。
    */
@@ -661,6 +729,7 @@ export function createFleetScheduler({
       }
     }
     ticking = true
+    haltedPaneKeys = new Map()
     try {
       const summary = {
         ingested: 0,
@@ -695,7 +764,7 @@ export function createFleetScheduler({
    * - assistant 的 tool_use 块 → appendEvent('tool_call', { tool, toolUseId })（F-601 归一化四类之一）；
    * - result → updateUsage({ turns: num_turns, tokens: usage 求和 })（累计口径）+
    *   appendEvent('headless_result', …，含 D19 的 subtype/terminal_reason/error_code/errors) +
-   *   状态迁移（isError ? failed : wait_review，走 handleAgentEvent 的映射）；失败迁移会顺路走
+   *   状态迁移（isHeadlessResultError ? failed : wait_review，走 handleAgentEvent 的映射）；失败迁移会顺路走
    *   熔断计数（noteFailureSafe）。
    * 尽力而为：pollEvents 抛错或 store 写失败都吞掉，不阻断本轮护栏与派发。
    */
@@ -871,13 +940,20 @@ export function createFleetScheduler({
             await captureHeadlessSessionId(taskId, headlessSessionId)
           }
           if (settle) {
+            // G8 §8.1：错误结束的判据与 runner / main 共用 isHeadlessResultError。真机 qodercli 的
+            // result 行常常**不带 is_error**，只给 subtype:'error_max_turns' /
+            // terminal_reason:'max_turns'（D19 的取证字段）——只看 `isError === true` 就把回合耗尽
+            // 报成 done，任务迁 wait_review 交人工评审一条根本没跑完的活。
+            const resultSettleFailed = isHeadlessResultError(event)
             await handleAgentEvent({
               taskId,
-              state: event.isError === true ? 'error' : 'done',
+              state: resultSettleFailed ? 'error' : 'done',
               payload: { source: 'headless_result' },
               // 只在错误结束时带判据：done 收口的 detail 里没有 subtype，塞一个空对象进去等于
               // 给「什么都没取证」造一个看起来像取证的形状。
-              ...(event.isError === true ? { detail: { signal: 'result_line', ...resultRow } } : {})
+              ...(resultSettleFailed
+                ? { detail: { signal: 'result_line', ...resultRow } }
+                : {})
             })
           }
         }
@@ -1334,7 +1410,48 @@ export function createFleetScheduler({
       const circuitOpen = streak >= cfg.circuitFailureLimit
       // E6：这里只做「墙钟重新起算」那一半——新一轮 claim 会重写 startedAt、开新 run 行，
       // 回合预算由新一轮 CLI 进程自己数；工作树那一半在 launchClaimed 的复用分岔里（不建新树）。
-      if (!circuitOpen && fresh.resumedCount < cfg.autoResumeMax) {
+      const willAutoResume = !circuitOpen && fresh.resumedCount < cfg.autoResumeMax
+      // G8 §8.2：**先停旧进程并确认，再决定续跑还是收口**（顺序即修复本身）。
+      // 原来这里只搬状态，替换轮在同 tick 的 dispatch 里就起来了，旧 agent 仍在同一棵工作树上
+      // 写；旧终端更要等新 launch 成功才关。停不住就不续——宁可转人工，不要让两个进程抢一棵树。
+      const stop = await stopTimedOutAgent(fresh, {
+        context: willAutoResume ? 'timeout' : 'timeout_final',
+        // 终态分支才删提示词文件（D22c）；续跑轮还要靠它，不能提前清。
+        cleanupPromptFile: !willAutoResume
+      })
+      if (willAutoResume && !stop.confirmed) {
+        // 转人工的取证：到底是「杀进程失败」还是「终端关不掉」，两者要去查的东西不同，
+        // 必须原样留在迁移 detail / 事件 / 审计三处同一组值（对齐 F-735 的归因纪律）。
+        const evidence = {
+          timeoutSec,
+          elapsedMs,
+          ...(stop.cancelError !== null ? { cancelError: stop.cancelError } : {}),
+          ...(stop.failed.length > 0 ? { terminalsFailed: stop.failed } : {})
+        }
+        await store.transitionTask(fresh.id, 'failed', {
+          reason: TIMEOUT_STOP_UNCONFIRMED_REASON,
+          actor: 'scheduler',
+          detail: evidence
+        })
+        await store.appendEvent(
+          fresh.id,
+          TIMEOUT_STOP_UNCONFIRMED_REASON,
+          evidence,
+          { source: 'scheduler' }
+        )
+        await store.appendAudit(TIMEOUT_STOP_UNCONFIRMED_REASON, {
+          taskId: fresh.id,
+          ...evidence,
+          autoResumeSuppressed: true
+        })
+        await noteFailureSafe(fresh.id, TIMEOUT_STOP_UNCONFIRMED_REASON)
+        // D22c：这一支是终态，但停进程时按「可能还要续跑」准备，没删提示词文件——收口后补上，
+        // 尽力而为（removeDispatchPromptFile 自己吞错）。
+        await removeDispatchPromptFile(fleetDispatchPromptPath(fresh.id), { fs: fsDeps })
+        summary.timeoutFailed++
+      } else if (willAutoResume) {
+        // 关掉的这批终端记下来，让本 tick 的 new_round 清理跳过它们（见 haltedPaneKeys 声明处）。
+        if (stop.closed.length > 0) haltedPaneKeys.set(fresh.id, [...stop.closed])
         const resumedCount = await store.bumpResumedCount(fresh.id)
         await store.appendEvent(
           fresh.id,
@@ -1381,12 +1498,9 @@ export function createFleetScheduler({
         )
         await store.appendAudit('timeout_final', { taskId: fresh.id, timeoutSec, elapsedMs })
         await noteFailureSafe(fresh.id, 'timeout_final')
-        // D21：超时收口=终态，关掉本任务全部已记录 fleet 终端（失败只记审计，不回滚 failed）。
-        // D22c：终态同时尽力删除提示词文件。
-        await closeRecordedTerminals(fresh.id, {
-          context: 'timeout_final',
-          cleanupPromptFile: true
-        })
+        // D21 / D22c 的关终端 + 删提示词文件已在上面的 stopTimedOutAgent 里做过
+        // （context 'timeout_final'、cleanupPromptFile:true）——这里不再二次关闭，否则
+        // 同一批 paneKey 会留下两条 task.terminals_closed 审计。
         summary.timeoutFailed++
       }
     }
@@ -1675,14 +1789,30 @@ export function createFleetScheduler({
         return
       }
     }
+    // 走到这里就是「回落 launch」：G8 §8.3 的人工答复不能随续跑分岔一起丢掉，合并进交给 runner
+    // 的浅拷贝（tasks.prompt 在库里仍是原文），拼在收尾指令之前 → 收尾指令照旧排最后。
+    const answer = await queuedAnswerForFallback(claimed)
+    const answered =
+      answer === null ? claimed : { ...claimed, prompt: mergeQueuedAnswer(claimed.prompt, answer) }
+    let result
     try {
       // 与接线前同一口径：拼提示词/写文件通道的抛错也走下面的 launch_failed 显式收口，
       // 不能让它裸奔出 tick（那样任务会卡在 running）。
-      const dispatchTask = await withDispatchWrapUp(claimed)
-      const result =
+      const dispatchTask = await withDispatchWrapUp(answered)
+      result =
         (await runner.launch(
           reuseWorkspaceId === null ? dispatchTask : { ...dispatchTask, reuseWorkspaceId }
         )) ?? {}
+    } catch (err) {
+      // G8 §8.4：launch_failed 只描述「派发本身失败」——agent 没起来才收口、才关历史终端。
+      await handleLaunchFailure(claimed, err, summary)
+      return
+    }
+    // G8 §8.4：走到这里 agent 已经起来了，后面的记账失败一律不许改判任务状态。原先它们和
+    // runner.launch 共用一个 catch，一次 "database is locked" 就能把 running 拖成
+    // failed(launch_failed)，还顺手关掉刚起来的终端——调度器自己杀了自己的 agent。
+    summary.launched++
+    try {
       // worktree 元数据（真实 branch / worktree 名 / 绝对路径 / head）：runner 从 workspace.list 回查
       // （见 orca-runner.mjs launch）。只收 runner 显式返回的字段（undefined 不动库），落库到
       // TaskRow.branch/worktreeName/worktreePath（TaskView 与 PR 通道 task-actions 按
@@ -1781,35 +1911,54 @@ export function createFleetScheduler({
             }
           : {})
       })
-      summary.launched++
-      // D21：新轮次拿到新 paneKey 且 launched 已落库，best-effort 关掉历史轮次的终端
-      // （严格排除本次新终端，止住「每轮多一个」）。失败只记审计，不影响已起来的本轮 agent。
-      await closeRecordedTerminals(claimed.id, {
-        exclude:
-          typeof result.paneKey === 'string' && result.paneKey !== '' ? [result.paneKey] : [],
-        context: 'new_round'
-      })
-    } catch (err) {
-      const message = err?.message ?? String(err)
-      await store.transitionTask(claimed.id, 'failed', {
-        reason: 'launch_failed',
-        actor: 'scheduler',
-        detail: { message }
-      })
-      await store.appendAudit('launch_failed', {
-        taskId: claimed.id,
-        projectId: claimed.projectId,
-        message
-      })
-      await noteFailureSafe(claimed.id, 'launch_failed')
-      // D21：派发失败=终态，历史轮次若还挂着 fleet 终端一并关掉（本次新终端没起来）。
-      // D22c：终态同时尽力删除提示词文件。
-      await closeRecordedTerminals(claimed.id, {
-        context: 'launch_failed',
-        cleanupPromptFile: true
-      })
-      summary.launchFailed++
+    } catch {
+      // G8 §8.4：写库通道自己坏了（磁盘满 / database is locked / 连接被宿主回收）。没有地方
+      // 补记审计或事件——刚抛错的正是那条通道；此时唯一正确的是把任务状态与终端留在原地：
+      // agent 在跑，看板的「运行中」是真的，改判 failed 才是假数据。
     }
+    // D21：新轮次拿到新 paneKey 且 launched 已落库，best-effort 关掉历史轮次的终端
+    // （严格排除本次新终端，止住「每轮多一个」）。失败只记审计，不影响已起来的本轮 agent。
+    // G8 §8.2：超时自动续跑的这一轮，历史终端在入队前就被 stopTimedOutAgent 关掉了
+    // （不关掉就不许 requeue），这里把它们一并排除，别对同一批终端关第二次。
+    const halted = haltedPaneKeys.get(claimed.id)
+    haltedPaneKeys.delete(claimed.id)
+    await closeRecordedTerminals(claimed.id, {
+      exclude: [
+        ...(typeof result.paneKey === 'string' && result.paneKey !== '' ? [result.paneKey] : []),
+        ...(Array.isArray(halted) ? halted : [])
+      ],
+      context: 'new_round'
+    })
+  }
+
+  /**
+   * G8 §8.4：真·派发失败的收口——**唯一**产出 launch_failed 的地方（agent 没起来）。
+   * 改判 failed + 关历史轮次终端 + 尽力删提示词文件。派发成功后的记账失败绝不进这里，
+   * 否则等于调度器亲手把一个正在跑的 agent 判死并掐掉终端。
+   * @param {TaskRow} claimed
+   * @param {unknown} err
+   * @param {{ launched: number, launchFailed: number }} summary
+   */
+  async function handleLaunchFailure(claimed, err, summary) {
+    const message = err?.message ?? String(err)
+    await store.transitionTask(claimed.id, 'failed', {
+      reason: 'launch_failed',
+      actor: 'scheduler',
+      detail: { message }
+    })
+    await store.appendAudit('launch_failed', {
+      taskId: claimed.id,
+      projectId: claimed.projectId,
+      message
+    })
+    await noteFailureSafe(claimed.id, 'launch_failed')
+    // D21：派发失败=终态，历史轮次若还挂着 fleet 终端一并关掉（本次新终端没起来）。
+    // D22c：终态同时尽力删除提示词文件。
+    await closeRecordedTerminals(claimed.id, {
+      context: 'launch_failed',
+      cleanupPromptFile: true
+    })
+    summary.launchFailed++
   }
 
   /**
@@ -1822,6 +1971,22 @@ export function createFleetScheduler({
     if (typeof store.listEvents !== 'function') return null
     try {
       return planResumeDispatch(await store.listEvents(claimed.id))
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 回落 launch 前找回人工答复（G8 §8.3，readQueuedAnswerText 的 store 侧包装）。
+   * 独立于 planResume：runner 没有 resume、或续跑判据不成立时也要读得到——那正是答复原先丢失的路径。
+   * store 缺 listEvents 或读失败一律 null（回落 launch 照旧，探测失败绝不搞挂派发）。
+   * @param {TaskRow} claimed
+   * @returns {Promise<string|null>}
+   */
+  async function queuedAnswerForFallback(claimed) {
+    if (typeof store.listEvents !== 'function') return null
+    try {
+      return readQueuedAnswerText(await store.listEvents(claimed.id))
     } catch {
       return null
     }
@@ -1851,27 +2016,32 @@ export function createFleetScheduler({
    * 事件（collectLaunchedPaneKeys），exclude 用来保住「本轮新终端」。仅当 runner 实现了可选方法
    * closeTaskTerminals 时生效——缺省时什么也不做（调度器此前本就不关终端，保持旧行为）。
    * 永不抛错：失败只落审计，绝不影响已生效的迁移/已经起来的本轮 agent。
+   * **返回值只被 §8.2 的超时收口用**（要拿「有没有全部确认关闭」当能否自动续跑的闸）；
+   * 其余调用方按既有口径忽略它。`available:false` = runner 没实现 closeTaskTerminals，
+   * 即调度器此前本就不关终端的缺省行为，调用方据此保持旧语义而不是判「停不住」。
    * @param {string} taskId
    * @param {{ exclude?: string[], context?: string, cleanupPromptFile?: boolean }} [opts]
    *   cleanupPromptFile：终态收口时顺带删除 D22c 的提示词文件（删除失败只吞，不影响收口）。
+   * @returns {{ available: boolean, closed: string[], failed: Array<{ paneKey: string, reason: string }> }}
    */
   async function closeRecordedTerminals(
     taskId,
     { exclude = [], context, cleanupPromptFile = false } = {}
   ) {
+    const idle = { available: true, closed: [], failed: [] }
     // D22c：先做文件清理再判关闭通道——runner 没有 closeTaskTerminals 时也照样清理。
     if (cleanupPromptFile) {
       await removeDispatchPromptFile(fleetDispatchPromptPath(taskId), { fs: fsDeps })
     }
-    if (typeof runner.closeTaskTerminals !== 'function') return
+    if (typeof runner.closeTaskTerminals !== 'function') return { ...idle, available: false }
     let events
     try {
       events = await store.listEvents(taskId)
     } catch {
-      return
+      return idle
     }
     const paneKeys = collectLaunchedPaneKeys(events, { exclude })
-    if (paneKeys.length === 0) return
+    if (paneKeys.length === 0) return idle
     const task = (await store.getTask?.(taskId)) ?? { id: taskId }
     let outcome
     try {
@@ -1898,6 +2068,42 @@ export function createFleetScheduler({
       if (failed.length > 0) await store.appendAudit('task.terminal_close_failed', detail)
     } catch {
       // 同上。
+    }
+    return { available: true, closed, failed }
+  }
+
+  /**
+   * G8 §8.2：超时收口前**先把旧进程按停**，并给出「是否确认停住」的结论。
+   *
+   * 为什么不能只改状态：enforceTimeouts 过去只做 running→paused→queued 的账面搬迁，替换轮的
+   * launch 在同一 tick 里就发出去了，而旧 agent 还在原工作树上继续编辑/提交、旧终端要等新
+   * launch 成功才关（D21 的 new_round）。两个进程写同一棵树 = 真机的 lost update，
+   * 谁也没法解释最后那个提交是谁提的。
+   *
+   * 停 = `runner.cancel`（尽力而为，端口自己不改任务状态）+ 关掉时间线上全部已记录 fleet 终端。
+   * 确认口径取**两者都干净**：cancel 抛错算没停住；closeTaskTerminals 返回 failed 非空、
+   * 或整个调用抛错也算没停住。runner 没实现 closeTaskTerminals 时退回既有缺省行为
+   * （调度器本就不关终端 → 不阻塞自动续跑，否则旧 RunnerPort 实现全线退化成转人工）。
+   * @param {TaskRow} task
+   * @param {{ context: string, cleanupPromptFile: boolean }} opts
+   * @returns {Promise<{ confirmed: boolean, cancelError: string|null,
+   *   failed: Array<{ paneKey: string, reason: string }> }>}
+   */
+  async function stopTimedOutAgent(task, { context, cleanupPromptFile }) {
+    let cancelError = null
+    if (typeof runner.cancel === 'function') {
+      try {
+        await runner.cancel(task)
+      } catch (err) {
+        cancelError = err instanceof Error ? err.message : String(err)
+      }
+    }
+    const close = await closeRecordedTerminals(task.id, { context, cleanupPromptFile })
+    return {
+      confirmed: cancelError === null && (!close.available || close.failed.length === 0),
+      cancelError,
+      closed: close.closed,
+      failed: close.failed
     }
   }
 

@@ -99,8 +99,8 @@ const LINE_BUDGETS: Record<string, number> = {
   'worker/observer/observer.test.mjs': 3300, // G7 回归用例后实测 3292，评审侧点名上调 3100→3300
   'worker/scheduler/fleet-scheduler.mjs': 2300, // G8（PRD §8）修复后实测 2295，评审侧点名上调 2100→2300
   'worker/scheduler/fleet-scheduler.test.mjs': 4900, // G8 回归用例后实测 4875，评审侧点名上调 4350→4900
-  'worker/store/fleet-store.mjs': 1650, // G8 修复后实测 1627，评审侧点名上调 1600→1650
-  'worker/store/fleet-store.test.mjs': 2200, // G8 回归用例后实测 2162，评审侧点名上调 2050→2200
+  'worker/store/fleet-store.mjs': 1650, // G8 修复 + §4.5 mutateKv 后实测 1650，评审侧点名上调 1600→1650
+  'worker/store/fleet-store.test.mjs': 2250, // G8 与 §4.5 并发读改写回归用例后实测 2204，评审侧点名上调 2050→2250
   'worker/surface/commands.mjs': 1100, // F-736 newTask 键表导出自 CREATE_TASK_PARAM_KEYS（实测 1091，额度未动）
   'worker/surface/commands.test.mjs': 1450, // F-736 §3.5/3.6 用例（评审侧预授权 1400→1500，按实测取整到 50）；实测 1435
   'worker/surface/notifications.mjs': 450,

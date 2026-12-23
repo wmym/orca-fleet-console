@@ -74,13 +74,14 @@ orca plugin install <解包后的 fleet-console 目录> --approve ap1-…
 | 本地直连 git 例外 | 插件设置 `allowLocalDirectGit`（默认开） | 控制 worker 是否允许在 workspace/worktree 里直接跑只读 git（diff 分页、改动统计等） |
 | 并发上限等 | worker 内部 KV / 默认值 | 全局并发默认 8、每项目默认 3；详见 [docs/dev-guide.md](docs/dev-guide.md) §3.3 |
 
-**环境变量（如实）**：worker 读三个自有变量——`FLEET_CONSOLE_DATA_DIR`（库目录）、
-`FLEET_CONSOLE_HEADLESS_MODEL`（无头模型档位）、`FLEET_CONSOLE_DISPATCH_FAILURE_WINDOW_MS`（派发失败
-观察窗口），取值来源是 worker 自己进程的环境变量。而 Orca 拉起 worker 时透传哪些变量由宿主侧的白名单
-决定，其中没有 `FLEET_CONSOLE_*`，所以**常规安装里这三个变量改不动**（单测、以及任何你能自行控制
-worker 环境的跑法除外）。把它们接进插件设置/存储通道的事已在
-[PRD v0.1.1 §6.3](docs/prd-v0.1.1-coderabbit-fixes.md) 立项，落地前请当作不可配：可配的只有
-`allowLocalDirectGit`（插件设置）与并发上限（看板 / worker KV）。
+**配置通道（PRD v0.1.1 §6.3 已落地）**：worker 启动时从插件自有配置通道读三项——`dataDir`（库目录）、
+`headlessModel`（无头模型档位）、`dispatchFailureWindowMs`（派发失败观察窗口）。读取顺序是
+`orca.settings.get` 优先、`orca.storage.get` 兜底（键名同上；`settings` 只回 manifest 声明过的键，
+当前只声明了 `allowLocalDirectGit`，所以生产实际生效的是插件 KV 的 storage 通道）。取值优先级为
+测试/接线 overrides > settings/storage 通道 > 环境变量 `FLEET_CONSOLE_DATA_DIR` /
+`FLEET_CONSOLE_HEADLESS_MODEL` / `FLEET_CONSOLE_DISPATCH_FAILURE_WINDOW_MS` > 默认值。宿主拉起 worker
+时不转发 `FLEET_CONSOLE_*`，所以常规安装请用配置通道；环境变量留给测试与手工启动。其它可配项为
+`allowLocalDirectGit`（插件设置）与并发上限（看板 / storage KV）。
 
 PR 通道默认只映射了 `deeptutor` 一个项目（`worker/host/pr-map.mjs`），其余项目 approve 后跳过开 PR 并记审计；
 运行期映射可通过 worker KV 覆盖。
@@ -97,7 +98,7 @@ cd orca-fleet-console                        # 仓库根，后面的命令都在
 
 # 环境：Node >= 22.5
 npm install
-npm test                                   # vitest，71 个测试文件（worker / editor / src / shared）
+npm test                                   # vitest，79 个测试文件（worker / editor / src / shared）
 
 # 开发方式加载到本机 Orca（钩子、监视重载；插件键为 local.fleet-console，任务库仍与 GitHub 安装同一份）
 orca plugin dev load .

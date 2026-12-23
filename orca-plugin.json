@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "fleet-console",
   "name": "Fleet Console",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "多任务派发作战地图：按项目并发把任务派给本地 agent，跟踪运行、护栏、评审与交付。",
   "repository": "https://github.com/wmym/orca-fleet-console",
   "license": "MIT",

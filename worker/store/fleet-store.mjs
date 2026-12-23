@@ -742,6 +742,7 @@ export async function createFleetStore(dbPath) {
    * @property {(taskId: string) => Promise<FleetRun[]>} listRuns
    * @property {(key: string, value: unknown) => Promise<void>} kvSet
    * @property {(key: string) => Promise<any>} kvGet
+   * @property {(key: string, mutator: (raw: any) => { write?: unknown, result?: any }) => Promise<any>} mutateKv
    */
 
   const store = {
@@ -1620,6 +1621,28 @@ export async function createFleetStore(dbPath) {
     async kvGet(key) {
       const row = stmt('SELECT value FROM kv WHERE key = ?').get(key)
       return row ? parseJson(row.value) : null
+    },
+
+    /**
+     * （契约外扩展，PRD §4.5）单键 KV 的读-改-写事务：BEGIN IMMEDIATE 内读原值、
+     * 同步 mutator 返回 `{ write, result }`；write 为 undefined 表示不写，抛错整段回滚。
+     * 跨连接/跨进程串行由 SQLite 写锁保证（与 creditRunUsage 同一口径）。
+     * @param {string} key
+     * @param {(raw: any) => { write?: unknown, result?: any }} mutator
+     */
+    async mutateKv(key, mutator) {
+      if (typeof mutator !== 'function') throw new TypeError('mutateKv: mutator 必须是函数')
+      return tx(() => {
+        const row = stmt('SELECT value FROM kv WHERE key = ?').get(key)
+        const raw = row ? parseJson(row.value) : null
+        const out = mutator(raw)
+        if (out && out.write !== undefined) {
+          stmt(
+            'INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+          ).run(key, JSON.stringify(out.write))
+        }
+        return out && out.result
+      })
     }
   }
 

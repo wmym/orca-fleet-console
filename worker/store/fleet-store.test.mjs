@@ -2160,3 +2160,45 @@ describe('G8 §8.5 creditRunUsage 高水位只认观测', () => {
     expect(await store.getUsage(t.id)).toEqual({ turns: 10, tokens: 400 })
   })
 })
+
+describe('FleetStore.mutateKv：单键 KV 原子读改写（PRD §4.5）', () => {
+  it('mutator 读原值、返回 write/result；write undefined 不写；抛错回滚', async () => {
+    const { store } = await makeStore('mutate-kv')
+    expect(
+      await store.mutateKv('map', (raw) => ({
+        write: { ...(raw ?? {}), a: { v: 1 } },
+        result: 'first'
+      }))
+    ).toBe('first')
+    expect(await store.kvGet('map')).toEqual({ a: { v: 1 } })
+    expect(
+      await store.mutateKv('map', (raw) => ({ result: Object.keys(raw) }))
+    ).toEqual(['a'])
+    await expect(
+      store.mutateKv('map', (raw) => {
+        raw.mutated = true
+        throw new Error('boom')
+      })
+    ).rejects.toThrow(/boom/)
+    expect(await store.kvGet('map')).toEqual({ a: { v: 1 } })
+  })
+
+  it('并发两个连接各加一键：不丢更新（BEGIN IMMEDIATE 串行）', async () => {
+    const { store: a, path } = await makeStore('mutate-kv-concurrent')
+    const b = trackStore(await createFleetStore(path))
+    await b.open()
+    await a.kvSet('map', {})
+    const upsert = (store, key) =>
+      store.mutateKv('map', (raw) => {
+        const next = { ...(raw ?? {}), [key]: { v: key } }
+        return { write: next, result: Object.keys(next).sort() }
+      })
+    await Promise.all([upsert(a, 'k1'), upsert(b, 'k2'), upsert(a, 'k3'), upsert(b, 'k4')])
+    expect(await a.kvGet('map')).toEqual({
+      k1: { v: 'k1' },
+      k2: { v: 'k2' },
+      k3: { v: 'k3' },
+      k4: { v: 'k4' }
+    })
+  })
+})

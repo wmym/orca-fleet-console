@@ -1303,7 +1303,14 @@ export async function createFleetStore(dbPath) {
      * T-103 的 67+15=82 回到 13 / 67），而跨轮续跑因为每轮一行 runs、各自从 0 起算，照常累加
      * （对照 T-18：三轮 2/2/3 合计 7，与修复前逐字相同）。
      * runId 缺失或该行不存在（内存替身 store / 收口后才回流）时退回 updateUsage 的增量语义——
-     * 判不出轮次就照旧记账，绝不静默丢账。
+     * 判不出轮次就照旧记账，绝不静默丢账（updateUsage 只加非 null 字段，未观测的不会变成 0）。
+     * G8 §8.5 的三条口径：
+     * - **只认实际观测**：usage 里没给（null/undefined）的字段一律不动。旧实现把未观测的列按
+     *   `COALESCE(charged, 0) + 0` 写成 0，于是「用量未知」在库里伪装成「已知为 0」。
+     * - **已知 0 与未知分得开**：增量为 0 但状态从未知变已知的，仍要写这一列（首个观测真的是
+     *   0 也要落库）；只有「值没变、状态也没变」才真的什么都不写。
+     * - **charged 取 max(旧, 观测) 而非累加**，且读改写全在同一条 BEGIN IMMEDIATE 里，
+     *   两个 worker 连接同时回流同一笔 result 也只入账一次。
      * @param {string} taskId
      * @param {string|null} runId
      * @param {{ turns?: number|null, tokens?: number|null }} usage 观测到的**本轮绝对值**
@@ -1313,29 +1320,67 @@ export async function createFleetStore(dbPath) {
       const turns = asCount(usage?.turns, 'turns')
       const tokens = asCount(usage?.tokens, 'tokens')
       if (turns == null && tokens == null) return { turns: 0, tokens: 0 }
-      const run =
-        typeof runId === 'string' && runId !== ''
-          ? stmt(
+      const hasRun = typeof runId === 'string' && runId !== ''
+      // G8 §8.5：读 charged 高水位与写回必须在**同一条写事务**里。旧实现在事务外 SELECT，
+      // 两个 worker 连接各读到同一份旧值 → 同一笔观测被记两次（BEGIN IMMEDIATE 先拿写锁，
+      // 读到的就是本事务即将修改的那一行，跨连接自然串行化）。
+      const outcome = hasRun
+        ? tx(() => {
+            const run = stmt(
               'SELECT charged_turns, charged_tokens FROM runs WHERE run_id = ? AND task_id = ?'
             ).get(runId, taskId)
-          : null
-      if (!run) {
-        await this.updateUsage(taskId, { turns, tokens })
-        return { turns: turns ?? 0, tokens: tokens ?? 0 }
-      }
-      const turnsDelta = turns == null ? 0 : Math.max(0, turns - Number(run.charged_turns ?? 0))
-      const tokensDelta = tokens == null ? 0 : Math.max(0, tokens - Number(run.charged_tokens ?? 0))
-      if (turnsDelta === 0 && tokensDelta === 0) return { turns: 0, tokens: 0 }
-      tx(() => {
-        stmt(
-          `UPDATE runs SET charged_turns = COALESCE(charged_turns, 0) + ?,
-             charged_tokens = COALESCE(charged_tokens, 0) + ? WHERE run_id = ?`
-        ).run(turnsDelta, tokensDelta, runId)
-        stmt(
-          'UPDATE tasks SET turns_total = COALESCE(turns_total, 0) + ?, tokens_total = COALESCE(tokens_total, 0) + ?, updated_at = ? WHERE task_id = ?'
-        ).run(turnsDelta, tokensDelta, nowIso(), taskId)
-      })
-      return { turns: turnsDelta, tokens: tokensDelta }
+            if (!run) return null
+            // null = 本轮还没观测过这一项（未知），0 = 观测过且真的是 0（已知）——两者绝不能混。
+            const prevTurns = run.charged_turns == null ? null : Number(run.charged_turns)
+            const prevTokens = run.charged_tokens == null ? null : Number(run.charged_tokens)
+            const turnsDelta = turns == null ? 0 : Math.max(0, turns - (prevTurns ?? 0))
+            const tokensDelta = tokens == null ? 0 : Math.max(0, tokens - (prevTokens ?? 0))
+            // 高水位只抬不降：charged = max(旧, 观测)，而不是「旧 + 增量」——增量是按旧值算的，
+            // 再加回去等于把并发/重放里的那笔差额记两遍。
+            const nextTurns = turns == null ? prevTurns : Math.max(prevTurns ?? 0, turns)
+            const nextTokens = tokens == null ? prevTokens : Math.max(prevTokens ?? 0, tokens)
+            const runSets = []
+            const runParams = []
+            if (nextTurns !== prevTurns) {
+              runSets.push('charged_turns = ?')
+              runParams.push(nextTurns)
+            }
+            if (nextTokens !== prevTokens) {
+              runSets.push('charged_tokens = ?')
+              runParams.push(nextTokens)
+            }
+            if (runSets.length > 0) {
+              stmt(
+                `UPDATE runs SET ${runSets.join(', ')} WHERE run_id = ? AND task_id = ?`
+              ).run(...runParams, runId, taskId)
+            }
+            if (turnsDelta > 0 || tokensDelta > 0) {
+              // 同样只动「本轮真的观测到且真的加账」的那一列：把没观测到的 tokens_total 从 NULL
+              // 刷成 0，等于在任务总额上再撒一次「已知为 0」的谎（getUsage 的 NULL 才是未知）。
+              const sets = []
+              const params = []
+              if (turnsDelta > 0) {
+                sets.push('turns_total = COALESCE(turns_total, 0) + ?')
+                params.push(turnsDelta)
+              }
+              if (tokensDelta > 0) {
+                sets.push('tokens_total = COALESCE(tokens_total, 0) + ?')
+                params.push(tokensDelta)
+              }
+              stmt(`UPDATE tasks SET ${sets.join(', ')}, updated_at = ? WHERE task_id = ?`).run(
+                ...params,
+                nowIso(),
+                taskId
+              )
+            }
+            return { turns: turnsDelta, tokens: tokensDelta }
+          })
+        : null
+      if (outcome !== null) return outcome
+      // runId 缺失或该行不存在（内存替身 store / 收口后才回流）：退回 updateUsage 的增量语义——
+      // 判不出轮次就照旧记账，绝不静默丢账。updateUsage 只加非 null 字段，未观测的不会变成 0。
+      await this.updateUsage(taskId, { turns, tokens })
+      return { turns: turns ?? 0, tokens: tokens ?? 0 }
     },
 
     /**

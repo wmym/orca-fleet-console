@@ -1330,7 +1330,8 @@ describe('超时护栏与自动续跑 (F-301)', () => {
     // approve(queued) → claim(running) → 超时收口(paused→queued) → 重新 claim(running)
     expect(tos).toEqual(['queued', 'running', 'paused', 'queued', 'running'])
     expect(summary).toMatchObject({ timeoutResumed: 1 })
-    expect(runner.calls).toHaveLength(2)
+    // G8 §8.2：续跑轮之前必须 cancel 旧进程
+    expect(runner.calls.map((c) => c.op)).toEqual(['launch', 'cancel', 'launch'])
     expect(
       (await store.listAudit()).some((a) => a.kind === 'timeout_resume' && a.detail?.taskId === id)
     ).toBe(true)
@@ -1352,7 +1353,7 @@ describe('超时护栏与自动续跑 (F-301)', () => {
     expect(events2.filter((e) => e.kind === 'timeout')).toHaveLength(1)
     const tos2 = events2.filter((e) => e.kind === 'transition').map((e) => e.payload.to)
     expect(tos2).toEqual(['queued', 'running', 'paused', 'queued', 'running', 'failed'])
-    expect(runner.calls).toHaveLength(2)
+    expect(runner.calls.map((c) => c.op)).toEqual(['launch', 'cancel', 'launch', 'cancel'])
     const audits = await store.listAudit()
     expect(audits.filter((a) => a.kind === 'timeout_resume')).toHaveLength(1)
     expect(audits.some((a) => a.kind === 'timeout_final' && a.detail?.taskId === id)).toBe(true)
@@ -1376,7 +1377,8 @@ describe('超时护栏与自动续跑 (F-301)', () => {
       .filter((e) => e.kind === 'transition')
       .map((e) => e.payload.to)
     expect(tos).toEqual(['queued', 'running', 'failed'])
-    expect(runner.calls).toHaveLength(1)
+    // 不续跑也要停旧进程（收口 failed 后遗留终端 = 孤儿 pane）
+    expect(runner.calls.map((c) => c.op)).toEqual(['launch', 'cancel'])
   })
 
   it('任务级 timeoutSec 覆盖全局默认', async () => {
@@ -1401,7 +1403,184 @@ describe('超时护栏与自动续跑 (F-301)', () => {
     const slowRow = await store.getTask(slowId)
     expect(slowRow.status).toBe('running')
     expect(slowRow.resumedCount).toBe(0)
-    expect(runner.calls).toHaveLength(3) // 初始 2 次 + fast 续跑 1 次
+    // 初始 2 次派发 + fast 超时先 cancel 再续跑 1 次；slow 未到期不受影响
+    expect(runner.calls.map((c) => c.op)).toEqual(['launch', 'launch', 'cancel', 'launch'])
+  })
+})
+
+describe('G8 §8.2 超时续跑前先停旧进程并确认停止', () => {
+  /**
+   * 单一有序流水：runner 的 launch/resume/cancel/关终端与 store 的 transition 混在一条序列里。
+   * 「先停再续」是顺序问题，分开记两个数组就没法证明 cancel 真的排在入队之前。
+   */
+  function makeStopEnv({ closeImpl, cancelImpl, config } = {}) {
+    let ms = BASE_MS
+    /** @type {string[]} */
+    const log = []
+    const store = createFakeStore({ now: () => ms })
+    const transition = store.transitionTask.bind(store)
+    store.transitionTask = async (taskId, to, meta = {}) => {
+      log.push(`transition:${to}`)
+      return transition(taskId, to, meta)
+    }
+    let seq = 0
+    const runner = {
+      async launch() {
+        seq += 1
+        log.push('launch')
+        return { runId: 'ws-1', paneKey: `term-${seq}` }
+      },
+      async resume() {
+        log.push('resume')
+        return { runId: 'ws-1', paneKey: `term-r${seq + 1}` }
+      },
+      async cancel(task) {
+        log.push('cancel')
+        if (cancelImpl) return cancelImpl(task)
+      },
+      async closeTaskTerminals(task, { paneKeys }) {
+        log.push(`close:${paneKeys.join('+')}`)
+        if (closeImpl) return closeImpl(task, { paneKeys })
+        return { closed: [...paneKeys], failed: [] }
+      }
+    }
+    const scheduler = createFleetScheduler({ store, runner, clock: () => ms, config })
+    const advance = (delta) => {
+      ms += delta
+    }
+    return { store, runner, scheduler, log, advance }
+  }
+
+  it('自动续跑：cancel 与终端关闭都排在 queued 入队与下一轮 launch 之前', async () => {
+    const { store, scheduler, log, advance } = makeStopEnv({ config: { timeoutSec: 60 } })
+    const [id] = await seedTasks(store, 1)
+    await scheduler.tick() // 首派 → launched term-1
+    log.length = 0
+    advance(61_000)
+    const summary = await scheduler.tick() // 同 tick：超时 → 停旧进程 → 入队 → 认领重开
+
+    expect(summary).toMatchObject({ timeoutResumed: 1, launchFailed: 0 })
+    expect(log).toEqual([
+      'cancel',
+      'close:term-1',
+      'transition:paused',
+      'transition:queued',
+      'launch'
+    ])
+    expect((await store.getTask(id)).status).toBe('running')
+    expect((await store.getTask(id)).resumedCount).toBe(1)
+  })
+
+  it('终端关闭有未确认项 → 不自动续跑：failed(timeout_stop_unconfirmed)，本轮不 launch、不烧续跑预算', async () => {
+    const { store, scheduler, log, advance } = makeStopEnv({
+      config: { timeoutSec: 60 },
+      closeImpl: (task, { paneKeys }) => ({
+        closed: [],
+        failed: paneKeys.map((paneKey) => ({ paneKey, reason: 'EBUSY' }))
+      })
+    })
+    const [id] = await seedTasks(store, 1)
+    await scheduler.tick()
+    log.length = 0
+    advance(61_000)
+    const summary = await scheduler.tick()
+
+    expect(summary).toMatchObject({ timeoutResumed: 0, timeoutFailed: 1, launched: 0 })
+    expect(log).toEqual(['cancel', 'close:term-1', 'transition:failed'])
+    const row = await store.getTask(id)
+    expect(row.status).toBe('failed')
+    expect(row.resumedCount).toBe(0) // 没续跑就不该把 autoResumeMax 额度吃掉
+
+    const events = await store.listEvents(id)
+    expect(events.some((e) => e.kind === 'timeout_stop_unconfirmed')).toBe(true)
+    expect(events.some((e) => e.kind === 'timeout')).toBe(false)
+    expect(events.some((e) => e.kind === 'auto_resumed')).toBe(false)
+    const failed = events
+      .filter((e) => e.kind === 'transition' && e.payload?.to === 'failed')
+      .at(-1)
+    expect(failed.payload.reason).toBe('timeout_stop_unconfirmed')
+    expect(failed.payload.detail).toMatchObject({
+      timeoutSec: 60,
+      terminalsFailed: [{ paneKey: 'term-1', reason: 'EBUSY' }]
+    })
+    const audit = (await store.listAudit()).find((a) => a.kind === 'timeout_stop_unconfirmed')
+    expect(audit.detail).toMatchObject({
+      taskId: id,
+      terminalsFailed: [{ paneKey: 'term-1', reason: 'EBUSY' }]
+    })
+  })
+
+  it('closeTaskTerminals 抛错（一个都没确认关掉）同样不许自动续跑', async () => {
+    const { store, scheduler, advance } = makeStopEnv({
+      config: { timeoutSec: 60 },
+      closeImpl: () => {
+        throw new Error('terminal.close boom')
+      }
+    })
+    const [id] = await seedTasks(store, 1)
+    await scheduler.tick()
+    advance(61_000)
+    await scheduler.tick()
+
+    expect((await store.getTask(id)).status).toBe('failed')
+    const failed = (await store.listEvents(id))
+      .filter((e) => e.kind === 'transition' && e.payload?.to === 'failed')
+      .at(-1)
+    expect(failed.payload.reason).toBe('timeout_stop_unconfirmed')
+    expect(failed.payload.detail.terminalsFailed[0]).toMatchObject({ reason: 'terminal.close boom' })
+  })
+
+  it('runner.cancel 抛错 = 停不住：即便终端全关掉也不自动续跑', async () => {
+    const { store, scheduler, log, advance } = makeStopEnv({
+      config: { timeoutSec: 60 },
+      cancelImpl: () => {
+        throw new Error('agent 进程杀不掉')
+      }
+    })
+    const [id] = await seedTasks(store, 1)
+    await scheduler.tick()
+    log.length = 0
+    advance(61_000)
+    await scheduler.tick()
+
+    expect(log).toEqual(['cancel', 'close:term-1', 'transition:failed'])
+    const failed = (await store.listEvents(id))
+      .filter((e) => e.kind === 'transition' && e.payload?.to === 'failed')
+      .at(-1)
+    expect(failed.payload.reason).toBe('timeout_stop_unconfirmed')
+    expect(failed.payload.detail).toMatchObject({ cancelError: 'agent 进程杀不掉' })
+  })
+
+  it('runner 没实现 closeTaskTerminals：按既有缺省 close 行为放行，自动续跑不回退', async () => {
+    const { store, runner, scheduler, advance } = makeEnv({ config: { timeoutSec: 60 } })
+    const [id] = await seedTasks(store, 1)
+    await scheduler.tick()
+    advance(61_000)
+    const summary = await scheduler.tick()
+
+    expect(summary).toMatchObject({ timeoutResumed: 1 })
+    expect((await store.getTask(id)).status).toBe('running')
+    expect(runner.calls.map((c) => c.op)).toEqual(['launch', 'cancel', 'launch'])
+  })
+
+  it('timeout_final 收口同样先 cancel（关终端与删提示词文件的既有口径不变）', async () => {
+    const { store, scheduler, log, advance } = makeStopEnv({
+      config: { timeoutSec: 60, autoResumeMax: 0 }
+    })
+    const [id] = await seedTasks(store, 1)
+    await scheduler.tick()
+    log.length = 0
+    advance(61_000)
+    const summary = await scheduler.tick()
+
+    expect(summary).toMatchObject({ timeoutResumed: 0, timeoutFailed: 1 })
+    expect(log).toEqual(['cancel', 'close:term-1', 'transition:failed'])
+    expect((await store.getTask(id)).status).toBe('failed')
+    expect(
+      (await store.listAudit()).some(
+        (a) => a.kind === 'task.terminals_closed' && a.detail?.context === 'timeout_final'
+      )
+    ).toBe(true)
   })
 })
 
@@ -1533,7 +1712,8 @@ describe('熔断：连续失败转人工 (F-306)', () => {
     const row = await store.getTask(id)
     expect(row.status).toBe('failed')
     expect(row.resumedCount).toBe(0)
-    expect(runner.calls).toHaveLength(4) // 初始 1 + 两次重派 + 熔断前最后入队那次，无第 5 次派发
+    // 初始 1 + 两次重派 + 熔断前最后入队那次 = 4 次派发；熔断打开后超时只停进程，无第 5 次派发
+    expect(runner.calls.map((c) => c.op)).toEqual(['launch', 'launch', 'launch', 'launch', 'cancel'])
     expect((await store.listEvents(id)).filter((e) => e.kind === 'timeout')).toHaveLength(0)
     expect((await store.listEvents(id)).filter((e) => e.kind === 'timeout_final')).toHaveLength(1)
     expect((await store.listEvents(id)).filter((e) => e.kind === 'circuit_open')).toHaveLength(1) // 不重复
@@ -1929,6 +2109,87 @@ describe('无头事件回流 (F-203/F-303 ingest)', () => {
       errors: ['Reached maximum number of turns (3)']
     })
     expect((await store.getTask(id)).status).toBe('failed')
+  })
+
+  // G8 §8.1：收口判据必须与 runner/main 同一把尺（isHeadlessResultError）。真机形状是
+  // qodercli 的 result 行只给 subtype/terminal_reason、is_error 缺席（undefined），
+  // 只看 isError === true 就把回合耗尽报成 done → wait_review，人评审一条根本没跑完的活。
+  it('§8.1：只带 subtype/terminal_reason 的 result（is_error 缺席）→ failed 且取证随迁移落库', async () => {
+    const { store, scheduler } = makeEnv()
+    const [id] = await seedTasks(store, 1)
+    const runner = runnerWithPollEvents([
+      {
+        taskId: id,
+        events: [
+          {
+            kind: 'result',
+            numTurns: 30,
+            subtype: 'error_max_turns',
+            terminal_reason: 'max_turns'
+          }
+        ]
+      }
+    ])
+    const sched = createFleetScheduler({ store, runner })
+    await scheduler.tick()
+    await sched.tick()
+
+    expect((await store.getTask(id)).status).toBe('failed')
+    const failed = (await store.listEvents(id))
+      .filter((e) => e.kind === 'transition' && e.payload?.to === 'failed')
+      .at(-1)
+    expect(failed.payload.reason).toBe('agent_error')
+    expect(failed.payload.detail).toMatchObject({
+      signal: 'result_line',
+      subtype: 'error_max_turns',
+      terminal_reason: 'max_turns'
+    })
+  })
+
+  it('§8.1：terminal_reason 指向日志里的失败/中止（非 max_turns）同样收口 failed', async () => {
+    const { store, scheduler } = makeEnv()
+    const [id] = await seedTasks(store, 1)
+    const runner = runnerWithPollEvents([
+      { taskId: id, events: [{ kind: 'result', numTurns: 8, terminal_reason: 'turn_limit' }] }
+    ])
+    const sched = createFleetScheduler({ store, runner })
+    await scheduler.tick()
+    await sched.tick()
+    expect((await store.getTask(id)).status).toBe('failed')
+  })
+
+  it('§8.1：成功结束的形状不被误判——isError:false / 无信号 / completed 仍 wait_review', async () => {
+    for (const result of [
+      { kind: 'result', isError: false, numTurns: 4, tokens: 1200 },
+      { kind: 'result', numTurns: 4, tokens: 1200 },
+      { kind: 'result', numTurns: 4, subtype: 'success', terminal_reason: 'completed' }
+    ]) {
+      const { store, scheduler } = makeEnv()
+      const [id] = await seedTasks(store, 1)
+      const sched = createFleetScheduler({
+        store,
+        runner: runnerWithPollEvents([{ taskId: id, events: [result] }])
+      })
+      await scheduler.tick()
+      await sched.tick()
+      expect((await store.getTask(id)).status).toBe('wait_review')
+    }
+  })
+
+  it('§8.1：isError:true 的既有收口不回退（failed + detail 带 result_line 证据）', async () => {
+    const { store, scheduler } = makeEnv()
+    const [id] = await seedTasks(store, 1)
+    const runner = runnerWithPollEvents([
+      { taskId: id, events: [{ kind: 'result', isError: true, numTurns: 2, error_code: '1' }] }
+    ])
+    const sched = createFleetScheduler({ store, runner })
+    await scheduler.tick()
+    await sched.tick()
+    expect((await store.getTask(id)).status).toBe('failed')
+    const failed = (await store.listEvents(id))
+      .filter((e) => e.kind === 'transition' && e.payload?.to === 'failed')
+      .at(-1)
+    expect(failed.payload.detail).toMatchObject({ signal: 'result_line', isError: true })
   })
 
   it('assistant 的 toolCalls → tool_call 事件逐条落时间线并归属当前 run（F-601）', async () => {
@@ -2654,6 +2915,144 @@ describe('D21 收口/续跑关本任务全部 fleet 终端', () => {
   })
 })
 
+describe('G8 §8.4 派发成功后的记账失败不改判 launch_failed', () => {
+  /**
+   * 真机形状：runner.launch 已经成功、agent 正在跑，之后某类写库调用崩了（磁盘满 / SQL 变量上限 /
+   * 连接被宿主回收）。这类失败原先和 launch 抛错共用一个 catch → 任务被改判 failed(launch_failed)，
+   * 顺手把**刚起来的那条终端**关掉，看板还在说"派发失败"，实际 agent 被杀。
+   */
+  function makeBookkeepEnv({ breakMethods = [] } = {}) {
+    let currentMs = BASE_MS
+    const clock = () => currentMs
+    const store = createFakeStore({ now: () => currentMs })
+    /** 每批被关的 paneKeys —— 「有没有关掉本轮终端」只能从这里看。 */
+    const closeCalls = []
+    const calls = []
+    let seq = 0
+    let failuresLeft = 0
+    let failureError = null
+    const runner = {
+      closeCalls,
+      calls,
+      failNextLaunch(error = new Error('spawn failed')) {
+        failuresLeft = 1
+        failureError = error
+      },
+      async launch(task) {
+        calls.push('launch')
+        seq += 1
+        if (failuresLeft > 0) {
+          failuresLeft -= 1
+          throw failureError
+        }
+        return { runId: `run-${seq}`, paneKey: `pane-${task.id}-${seq}`, branch: 'fleet/x' }
+      },
+      async resume(task) {
+        calls.push('resume')
+        seq += 1
+        return { runId: `run-${seq}`, paneKey: `pane-${task.id}-${seq}` }
+      },
+      async cancel() {
+        calls.push('cancel')
+      },
+      async closeTaskTerminals(task, { paneKeys }) {
+        closeCalls.push([...paneKeys])
+        return { closed: [...paneKeys], failed: [] }
+      }
+    }
+    for (const method of breakMethods) {
+      if (typeof store[method] !== 'function') continue
+      store[method] = async () => {
+        throw new Error(`${method}: database is locked`)
+      }
+    }
+    const scheduler = createFleetScheduler({ store, runner, clock, fs: createMemoryFs() })
+    return { store, runner, scheduler, closeCalls, calls }
+  }
+
+  const failedReason = async (store, id) => {
+    const row = await store.getTask(id)
+    if (row.status !== 'failed') return null
+    const last = (await store.listEvents(id))
+      .filter((e) => e.kind === 'transition' && e.payload?.to === 'failed')
+      .at(-1)
+    return last?.payload?.reason ?? null
+  }
+
+  it('首轮派发：appendAudit 抛错后任务仍 running，launched 已落库且不记 launch_failed', async () => {
+    const { store, runner, scheduler } = makeBookkeepEnv({ breakMethods: ['appendAudit'] })
+    const [id] = await seedTasks(store, 1)
+
+    const summary = await scheduler.tick()
+
+    expect((await store.getTask(id)).status).toBe('running')
+    expect(await failedReason(store, id)).toBeNull()
+    expect((await store.listEvents(id)).filter((e) => e.kind === 'launched')).toHaveLength(1)
+    expect(runner.calls).toEqual(['launch'])
+    expect(summary).toMatchObject({ launched: 1, launchFailed: 0 })
+  })
+
+  it('第二轮派发：appendAudit 抛错不得关掉本轮刚起来的终端（旧实现连带 close 历史终端）', async () => {
+    const { store, runner, scheduler } = makeBookkeepEnv({ breakMethods: ['appendAudit'] })
+    const [id] = await seedTasks(store, 1)
+    await scheduler.tick() // 首轮：pane-<id>-1
+    await scheduler.handleAgentEvent({ taskId: id, state: 'error' })
+    await store.transitionTask(id, 'queued', { reason: 'answer_reuse', actor: 'user' })
+
+    const summary = await scheduler.tick() // 第二轮：launch 成功，launch 审计写不进
+
+    expect((await store.getTask(id)).status).toBe('running')
+    const newPane = `pane-${id}-2`
+    const closed = runner.closeCalls.flat()
+    expect(closed).not.toContain(newPane)
+    // 历史终端该关的仍然关（隔离只针对"本轮已启动"的那条）
+    expect(closed).toContain(`pane-${id}-1`)
+    expect(summary).toMatchObject({ launched: 1, launchFailed: 0 })
+  })
+
+  it("appendEvent('launched') 抛错：仍算派发成功，不落 launch_failed 事件/审计", async () => {
+    const { store, runner, scheduler } = makeBookkeepEnv({ breakMethods: ['appendEvent'] })
+    const [id] = await seedTasks(store, 1)
+
+    const summary = await scheduler.tick()
+
+    expect((await store.getTask(id)).status).toBe('running')
+    expect(runner.calls).toEqual(['launch'])
+    expect((await store.listAudit()).filter((a) => a.kind === 'launch_failed')).toHaveLength(0)
+    const tos = (await store.listEvents(id))
+      .filter((e) => e.kind === 'transition')
+      .map((e) => e.payload.to)
+    expect(tos).toEqual(['queued', 'running'])
+    expect(summary).toMatchObject({ launched: 1, launchFailed: 0 })
+  })
+
+  it('setTaskWorktree 抛错：派发照旧成功，工作树元数据只是缺失（既有容错不回退）', async () => {
+    const { store, runner, scheduler } = makeBookkeepEnv({ breakMethods: ['setTaskWorktree'] })
+    const [id] = await seedTasks(store, 1)
+
+    await scheduler.tick()
+
+    expect((await store.getTask(id)).status).toBe('running')
+    expect(runner.calls).toEqual(['launch'])
+    expect((await store.getTask(id)).branch ?? null).toBeNull()
+  })
+
+  it('真·runner.launch 抛错仍是 launch_failed，并按终态关掉历史终端（隔离没有放宽这条）', async () => {
+    const { store, runner, scheduler } = makeBookkeepEnv()
+    const [id] = await seedTasks(store, 1)
+    await scheduler.tick() // 首轮终端 pane-<id>-1 还在跑
+    await scheduler.handleAgentEvent({ taskId: id, state: 'error' })
+    await store.transitionTask(id, 'queued', { reason: 'answer_reuse', actor: 'user' })
+    runner.failNextLaunch(new Error('spawn failed'))
+
+    const summary = await scheduler.tick()
+
+    expect(await failedReason(store, id)).toBe('launch_failed')
+    expect(runner.closeCalls.flat()).toContain(`pane-${id}-1`)
+    expect(summary).toMatchObject({ launched: 0, launchFailed: 1 })
+  })
+})
+
 describe('入队审批与全链路 (F-102)', () => {
   it('pending_approval 不被调度；approve 后 queued→running 全链路 + 幂等创建', async () => {
     const { store, runner, scheduler } = makeEnv()
@@ -3217,6 +3616,162 @@ describe('F-206 答复续跑接线：认领 queued 后走 runner.resume', () => 
     const summary = await scheduler.tick()
     expect(summary).toMatchObject({ resumed: 1, launched: 0 })
     expect((await store.getTask(id)).status).toBe('running')
+  })
+})
+
+/**
+ * G8 §8.3：回落 launch 的那一轮必须保住 queued 的答复正文。
+ * 旧口径里 detail.text 只由 planResumeDispatch 带进 runner.resume —— 一旦续跑判据不成立
+ * （无会话锚点）或 runner 根本没 resume / resume 抛错，正文就随分岔一起丢掉，回落的那轮
+ * launch 只带原始 brief：用户答过的内容 agent 再问一遍，白烧一轮。
+ */
+describe('G8 §8.3 回落 launch 保住 queued 答复', () => {
+  /** launch 收到的提示词即「真正发出去的那份」；库里 tasks.prompt 必须仍是用户原文。 */
+  function makeFallbackRunner({ withResume = true, resumeThrows = false } = {}) {
+    const calls = []
+    const launchArgs = []
+    const runner = {
+      calls,
+      launchArgs,
+      async launch(task) {
+        calls.push('launch')
+        launchArgs.push({
+          id: task.id,
+          prompt: task.prompt,
+          promptFile: task.promptFile ?? null,
+          reuseWorkspaceId: task.reuseWorkspaceId ?? null
+        })
+        return { runId: 'ws-new', paneKey: 'term-new' }
+      },
+      async cancel() {
+        calls.push('cancel')
+      }
+    }
+    if (withResume) {
+      runner.resume = async () => {
+        calls.push('resume')
+        if (resumeThrows) throw new Error('runner.resume: 会话已被宿主回收')
+        return { runId: 'ws-old', paneKey: 'term-resumed' }
+      }
+    }
+    return runner
+  }
+
+  /** 人工重试现场（task-actions 落库形状）：launched 锚点可摘掉，用于造「续跑判据不成立」。 */
+  async function seedAnswered(store, opts = {}) {
+    const {
+      text,
+      sessionId = 'sess-9',
+      queueReason = 'resumed_by_user',
+      agentKind = 'qoder',
+      prompt = '原任务提示词'
+    } = opts
+    const row = await store.createTask({
+      title: '失败重试任务',
+      prompt,
+      projectId: 'p1',
+      agentKind
+    })
+    await store.transitionTask(row.id, 'queued', { reason: 'approved', actor: 'test' })
+    await store.transitionTask(row.id, 'running', { reason: 'claim', actor: 'test' })
+    await store.appendEvent(row.id, 'launched', {
+      runId: 'ws-old',
+      paneKey: 'term-old',
+      ...(sessionId ? { sessionId } : {})
+    })
+    await store.transitionTask(row.id, 'failed', { reason: 'agent_error', actor: 'scheduler' })
+    await store.transitionTask(row.id, 'queued', {
+      reason: queueReason,
+      actor: 'user',
+      detail: { from: 'failed', ...(text === undefined ? {} : { text }) }
+    })
+    return row.id
+  }
+
+  function fallbackEnv(runnerOpts, schedulerOpts = {}) {
+    const store = createFakeStore()
+    const runner = makeFallbackRunner(runnerOpts)
+    const fs = createMemoryFs()
+    const scheduler = createFleetScheduler({ store, runner, fs, ...schedulerOpts })
+    return { store, runner, fs, scheduler }
+  }
+
+  it('runner 没有 resume（老宿主）：launch 提示词同时含原 brief 与答复，库里原文不动', async () => {
+    const { store, runner, scheduler } = fallbackEnv({ withResume: false })
+    const id = await seedAnswered(store, { text: '走 B 方案，别动迁移脚本' })
+
+    await scheduler.tick()
+
+    expect(runner.calls).toEqual(['launch'])
+    const prompt = runner.launchArgs[0].prompt
+    expect(prompt).toContain('原任务提示词')
+    expect(prompt).toContain('走 B 方案，别动迁移脚本')
+    // 收尾指令仍排在最后（答复拼在它之前，D83 的幂等前提不被破坏）
+    expect(prompt.indexOf(FLEET_WRAP_UP_MARKER)).toBeGreaterThan(
+      prompt.indexOf('走 B 方案，别动迁移脚本')
+    )
+    expect((await store.getTask(id)).prompt).toBe('原任务提示词')
+  })
+
+  it('有 resume 但无会话锚点（planResumeDispatch 返回 null）：答复照样跟到回落的 launch', async () => {
+    const { store, runner, scheduler } = fallbackEnv()
+    await seedAnswered(store, { text: '先只改 worker，前端下一轮', sessionId: null })
+
+    await scheduler.tick()
+
+    expect(runner.calls).toEqual(['launch'])
+    expect(runner.launchArgs[0].prompt).toContain('先只改 worker，前端下一轮')
+  })
+
+  it('resume 抛错回退 launch：答复随新一轮下发，收尾指令不多拼一份', async () => {
+    const { store, runner, scheduler } = fallbackEnv({ resumeThrows: true })
+    await seedAnswered(store, { text: '按你上一轮列的第 2 条做' })
+
+    await scheduler.tick()
+
+    expect(runner.calls).toEqual(['resume', 'launch'])
+    const prompt = runner.launchArgs[0].prompt
+    expect(prompt).toContain('按你上一轮列的第 2 条做')
+    expect(prompt.split(FLEET_WRAP_UP_MARKER)).toHaveLength(2)
+  })
+
+  it('answered 的文本没落 transition（既有注入通道）：等同没带答复，提示词与不续跑时逐字一致', async () => {
+    const answered = fallbackEnv({ withResume: false })
+    await seedAnswered(answered.store, { queueReason: 'answered' }) // detail 无 text
+    await answered.scheduler.tick()
+
+    const control = fallbackEnv({ withResume: false })
+    await seedAnswered(control.store, { queueReason: 'approved' }) // 首次派发现场
+    await control.scheduler.tick()
+
+    expect(answered.runner.launchArgs[0].prompt).toBe(control.runner.launchArgs[0].prompt)
+    expect(answered.runner.launchArgs[0].prompt).toBe('原任务提示词' + FLEET_WRAP_UP_DIRECTIVE)
+  })
+
+  it('无头文件通道（D22c）：合并后的正文写进提示词文件，答复不会因为走文件而丢', async () => {
+    const { store, runner, fs, scheduler } = fallbackEnv({ withResume: false })
+    await seedAnswered(store, { text: '附件里的第三点是答案', agentKind: 'qoder-cli' })
+
+    await scheduler.tick()
+
+    const promptFile = runner.launchArgs[0].promptFile
+    expect(typeof promptFile).toBe('string')
+    // 路径由调度器按任务 id 生成，从写入流水取内容（不猜宿主目录）
+    const content = fs.calls.writeFile.find((c) => c.path === promptFile)?.text ?? ''
+    expect(content).toContain('原任务提示词')
+    expect(content).toContain('附件里的第三点是答案')
+  })
+
+  it('答复已在任务正文里（宿主合并过）：不重复拼第二份', async () => {
+    const { store, runner, scheduler } = fallbackEnv({ withResume: false })
+    await seedAnswered(store, {
+      prompt: '原任务提示词\n用户答复：走 B 方案',
+      text: '走 B 方案'
+    })
+
+    await scheduler.tick()
+
+    expect(runner.launchArgs[0].prompt.split('走 B 方案')).toHaveLength(2)
   })
 })
 
